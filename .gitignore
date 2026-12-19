@@ -1,0 +1,16 @@
+# Build outputs & generated headers
+build/
+*.o
+*.elf
+*.bin
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Local deployment backups & scratch
+backups/
+*.log
+.DS_Store
+Thumbs.db
