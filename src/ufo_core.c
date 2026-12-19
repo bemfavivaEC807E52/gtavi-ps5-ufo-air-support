@@ -36,8 +36,9 @@
 #define ESCORT_ARRIVAL 17.0  // s of escort after arrival when nothing is found
 #define ESCORT_AFTER 8.0     // s of escort after the last strike
 #define SEEK_RESCAN 0.6      // s between sortie rescans while nothing is in range
-#define VOLLEY_CHARGE 0.45   // s from the lock (beams on, targets lifted) to the strike
-#define VOLLEY_GAP 0.35      // s between one strike and the next lock
+#define VOLLEY_CHARGE 0.15       // s from the lock (beams on) to the strike (non-lifting)
+#define VOLLEY_CHARGE_LIFT 0.35  // s for lifting styles (horizontal speed cancelled on lock)
+#define VOLLEY_GAP 0.15          // s between one strike and the next lock
 #define CLEAR_MISSES 6       // 清完再走: consecutive volleys cancelled by the final check
 #define ROOF_PERIOD 2.0      // s between roof probes during a sortie
 // Anti-gravity lift (re-opus-5\physics\REPORT.md): SET_ENTITY_VELOCITY replaces the velocity,
@@ -61,7 +62,7 @@
 #define LIFT_AIM 3.0f
 #define PED_AIM 0.4f
 #define DEG(x) ((x)*0.017453292f)
-#define VL_SETTLE_MAX 0.35        // s for the engine task (G06785190) to rebuild the dirty rows
+#define VL_SETTLE_MAX 0.12        // s for the engine task (G06785190) to rebuild the dirty rows
 static const Vec vl_spot_rgb={1.0f,0.06f,0.0f,0}, vl_core_rgb={1.0f,0.32f,0.12f,0};
 // Exposure bands (iteration 9): the same light reads dazzling at night and washes out under the
 // day's auto exposure (PID 178 19:55 videos v0 night / v1-v3 day), so every intensity follows the
@@ -99,7 +100,7 @@ static int band_of(int hour) {
 #define VORTEX_DROP (BELLY_DROP+1.2f)
 #define VORTEX_SCALE 1.8f
 #define ARC_SCALE 0.6f
-#define MERGE_LEAD 0.12
+#define MERGE_LEAD 0.08
 enum { LOOP_VORTEX, LOOP_ARC, LOOPS };
 #define HOLD_MAX 600.0       // s a sortie waits for its paused owner
 #define STALL_BACKOFF 10.0   // s between retries once the game stopped answering 3 times
@@ -120,10 +121,11 @@ enum { LOOP_VORTEX, LOOP_ARC, LOOPS };
 #define S16_FIRE    0x4429867Du
 #define S16_PREHEAT 0xCEBEB4C4u
 #define S16_BEAM    0x7DEF5749u
-#define S16_LOAD_MAX 2.5   // s from Load to HAS_ANIM_SCENE_LOADED
-#define S16_RUN_MAX 1.5    // s from Start (or a re-prepare) to IS_RUNNING (and loaded again)
-#define S16_FIRE_MAX 2.5   // s after b_fire without the vehicle beam section: strike anyway
-#define S16_BEAM_MAX 6.0   // s after b_fire at most, whatever the sections do
+#define S16_LOAD_MAX 1.2   // s from Load to HAS_ANIM_SCENE_LOADED
+#define S16_RUN_MAX 0.7    // s from Start (or a re-prepare) to IS_RUNNING (and loaded again)
+#define S16_FIRE_MAX 0.75  // s after b_fire without the vehicle beam section: strike anyway
+#define S16_BEAM_HOLD 0.20 // s after managed beams fire on live positions during Scene 16
+#define S16_BEAM_MAX 1.6   // s after b_fire at most, whatever the sections do
 enum { S16_OFF, S16_LOADING, S16_STARTING, S16_REPREP, S16_FIRED };
 static const char *const s16_names[]={"off","loading","starting","reprepare","fired"};
 // Airborne targets (helicopters, class 15, or vehicles in the air): in range by horizontal
@@ -424,14 +426,23 @@ static bool safe_at(const Ufo *u, const Guard *g, Vec pos, bool air) {
 
 // A negative hostility test is an early veto. Positive results still need all
 // ped and vehicle checks, including every passenger even if the driver qualifies.
-static int occupant(Ufo *u, const Guard *g, Guid p) {
+// allow_mission_combat: on foot, world-activity enemies (Stash Houses, gang hideouts,
+// ambushes) are script-spawned with IS_ENTITY_A_MISSION_ENTITY=1; allow them strictly
+// when actively in combat against the player or partner (fighting==1). Non-combatant
+// mission NPCs and mission vehicles remain protected.
+static int occupant_ex(Ufo *u, const Guard *g, Guid p, bool allow_mission_combat) {
     uint64_t fighting, cop;
     if (same(p,u->player) || same(p,g->partner) ||
         !NC(U_COMBAT,&fighting,G(p),G(u->player))) return 0;
     if (!fighting && present(g->partner) && !NC(U_COMBAT,&fighting,G(p),G(g->partner))) return 0;
     if (!fighting && (!g->wanted || !NC(U_COP,&cop,G(p)) || !cop)) return 0;
-    if (!is(u,U_EXISTS,p,true) || !is(u,U_MISSION,p,false) || !is(u,U_DEAD,p,false)) return 0;
+    if (!is(u,U_EXISTS,p,true) || !is(u,U_DEAD,p,false)) return 0;
+    if (!(allow_mission_combat && fighting) && !is(u,U_MISSION,p,false)) return 0;
     return fighting ? 2 : 1;
+}
+
+static int occupant(Ufo *u, const Guard *g, Guid p) {
+    return occupant_ex(u,g,p,false);
 }
 
 static bool vehicle_available(Ufo *u, Guid v) {
@@ -569,7 +580,7 @@ static bool safe_ped(Ufo *u, const Guard *g, Vec pos) {
 static int qualify_ped(Ufo *u, const Guard *g, Guid p, Vec *pos) {
     if (!present(p) || same(p,u->player) || same(p,g->partner) || struck(u,p)) return 0;
     if (!ufo_vec(&u->n,U_POS,p,pos) || !safe_ped(u,g,*pos)) return 0;
-    int rank=occupant(u,g,p);
+    int rank=occupant_ex(u,g,p,true);
     if (!rank) return 0;
     Guid riding;
     if (!NC(U_RIDING,&riding,G(p),0) || present(riding)) return 0;
@@ -726,6 +737,7 @@ static int memo_run(Ufo *u, MemoPass fn, void *ctx, int *passes_out) {
 typedef struct {
     UfoTarget q[UFO_QUEUE];
     int n, wanted, heli_n;
+    int peds_raw, peds_in, peds_combat, peds_mission, peds_dead, peds_ride;
     bool diag;
     VehicleStats stats;
     HeliInfo heli[HELI_MAX];
@@ -774,6 +786,7 @@ static int scan_targets(Ufo *u, TargetList *out) {
     out->n=0;
     out->wanted=0;
     out->heli_n=0;
+    out->peds_raw=out->peds_in=out->peds_combat=out->peds_mission=out->peds_dead=out->peds_ride=0;
     memset(&out->stats,0,sizeof out->stats);
     if (u->n.memo) warm_guards(u);
     if (!guards(u,&g)) return -1;
@@ -822,6 +835,7 @@ static int scan_targets(Ufo *u, TargetList *out) {
                                            .score=score,.airborne=air});
     }
     if (pcount<0) return total ? total : -1;
+    out->peds_raw=pcount;
     for (int i=0;i<pcount;i++) {
         if (u->n.owner_lost || (u->n.cancel && atomic_load(u->n.cancel))) return -1;
         if (scan_preempted(u)) return -2;
@@ -836,7 +850,19 @@ static int scan_targets(Ufo *u, TargetList *out) {
         if (u->n.memo) warm_ped(u,&g,peds[i]);
         Vec p;
         int rank=qualify_ped(u,&g,peds[i],&p);
-        if (!rank) continue;
+        if (!rank) {
+            if (!u->n.memo_missed && present(peds[i]) && !same(peds[i],u->player) && !same(peds[i],g.partner) &&
+                !struck(u,peds[i]) && ufo_vec(&u->n,U_POS,peds[i],&p) && safe_ped(u,&g,p)) {
+                uint64_t f=0, m=0, d=0;
+                Guid r={0};
+                out->peds_in++;
+                if (NC(U_COMBAT,&f,G(peds[i]),G(u->player)) && f) out->peds_combat++;
+                if (NC(U_MISSION,&m,G(peds[i])) && m) out->peds_mission++;
+                if (NC(U_DEAD,&d,G(peds[i])) && d) out->peds_dead++;
+                if (NC(U_RIDING,&r,G(peds[i]),0) && present(r)) out->peds_ride++;
+            }
+            continue;
+        }
         total++;
         enqueue(out->q,&out->n,(UfoTarget){.id=peds[i],.pos=p,.d2=distance2(p,g.pos[0]),.score=rank,.ped=true});
     }
@@ -887,6 +913,10 @@ static int scan(Ufo *u) {
             if (st->cls[c]) at+=snprintf(classes+at,sizeof classes-at,"%s%d:%d",at ? "," : "",c,st->cls[c]);
         phone_log("UFO: empty vehicles wanted=%d n=%d police=%d law=%d siren=%d class=%s",
                   list.wanted,st->empty,st->police,st->law,st->siren,classes);
+        u->next_stats_log=end+5;
+    } else if (total==0 && u->phase==SEEK && list.peds_raw>0 && end>=u->next_stats_log) {
+        phone_log("UFO: peds raw=%d in_range=%d combat=%d mission=%d dead=%d ride=%d",
+                  list.peds_raw,list.peds_in,list.peds_combat,list.peds_mission,list.peds_dead,list.peds_ride);
         u->next_stats_log=end+5;
     }
     // Every class 15 candidate of the final pass (re-codex-iter6\REPORT.md 2: PID 178 15:35-36,
@@ -984,7 +1014,8 @@ static int volley_check(Ufo *u, bool ok[UFO_VOLLEY], Guard *out) {
         if (!c.ok[i]) continue;
         const uint64_t (*s)[3]=r+at[i];
         Vec p=vec_of(s[0]);
-        if (!finite_vec(p) || (uint32_t)s[1][0]!=1 || (uint32_t)s[2][0] || (uint32_t)s[3][0]) continue;
+        bool allow_mission=u->volley[i].ped && u->volley[i].score>=2;
+        if (!finite_vec(p) || (uint32_t)s[1][0]!=1 || (uint32_t)s[2][0] || (!allow_mission && (uint32_t)s[3][0])) continue;
         if (u->volley[i].ped) {
             Guid riding;
             memcpy(&riding,s[4],sizeof riding);
@@ -1735,13 +1766,17 @@ static bool beamed(const Ufo *u) {
 }
 static bool loops_ready(const Ufo *u) { return u->n.fxl_ok && (u->fx_ready&FXA_PUZZ); }
 
+static double charge_time(const Ufo *u) {
+    return lifting(u) ? VOLLEY_CHARGE_LIFT : VOLLEY_CHARGE;
+}
+
 // The vortex's merge pulse and the primary lamp's discharge, MERGE_LEAD s before a timed strike
 // (not while Scene 16 holds the charge open): at most 3 calls, sent once a volley.
 static int pulse_calls(Ufo *u, UfoCall *calls, int *arc) {
-    double age=ufo_now()-u->locked;
+    double age=ufo_now()-u->locked, dur=charge_time(u);
     *arc=-1;
-    if (u->phase!=CHARGE || !u->locked || u->scene16 || u->fx_pulsed || age<VOLLEY_CHARGE-MERGE_LEAD ||
-        age>=VOLLEY_CHARGE) return 0;
+    if (u->phase!=CHARGE || !u->locked || u->scene16 || u->fx_pulsed || age<dur-MERGE_LEAD ||
+        age>=dur) return 0;
     int count=0;
     if (u->fx_loop[LOOP_VORTEX]>0) calls[count++]=UCALL(U_FX_EVOLVE,(uint64_t)(uint32_t)u->fx_loop[LOOP_VORTEX],FX_MERGE,fbits(1.0f),0);
     if (u->beam_ok && loops_ready(u) && u->fx_loop[LOOP_ARC]<=0) {
@@ -2025,13 +2060,123 @@ static int vl_row_calls(UfoCall *c, int32_t i, int kind, const UfoBeam *b, const
 
 static void vl_settle(Ufo *u);
 
+// ---- Iteration 11: the carrier follows the player (ufo_natives.h UFO_VL_POOL) ----
+// Moved only when farther than this from the player: the carrier is made at the player, and nearer
+// it stays drawn with the player's own sector.
+#define VL_MOVE_DIST 60.0f
+
+// The engine's encoding at carrier+70 (G06785190 0678535B..067853AD): x/32 and y/32 truncated
+// toward zero as int16 sectors at +7C/+7E, the remainders at +70/+74, z at +78. Exact both ways
+// (vl_decode): sector * 32 is exact and the remainder is a difference of two floats under 32 apart.
+static void vl_encode(Vec p, uint8_t at[16]) {
+    int16_t sx=(int16_t)truncf(p.x/UFO_VL_SECTOR), sy=(int16_t)truncf(p.y/UFO_VL_SECTOR);
+    float fx=p.x-(float)sx*UFO_VL_SECTOR, fy=p.y-(float)sy*UFO_VL_SECTOR;
+    memcpy(at,&fx,4);
+    memcpy(at+4,&fy,4);
+    memcpy(at+8,&p.z,4);
+    memcpy(at+12,&sx,2);
+    memcpy(at+14,&sy,2);
+}
+// Its decode (067851FE..0678522D, the S origin): sector * 32 + remainder, z as it is.
+static Vec vl_decode(const uint8_t at[16]) {
+    float fx, fy, z;
+    int16_t sx, sy;
+    memcpy(&fx,at,4);
+    memcpy(&fy,at+4,4);
+    memcpy(&z,at+8,4);
+    memcpy(&sx,at+12,2);
+    memcpy(&sy,at+14,2);
+    return (Vec){(float)sx*UFO_VL_SECTOR+fx,(float)sy*UFO_VL_SECTOR+fy,z,0};
+}
+
+// The carrier handle h names, looked up as the task does (pool slot, generation), and where it is.
+static bool vl_carrier(Ufo *u, uint32_t h, Vec *pos) {
+    uint64_t pool, base, flags_va;
+    uint8_t b[VL_POOL_BYTES], at[16];
+    uint32_t i=h&0x1ffff, stride, mask, flags;
+    if (!u->n.move_ok || i==0x1ffff || !ufo_read(&u->n,UFO_VL_POOL,&pool,8) || !vl_addr(pool) ||
+        !ufo_read(&u->n,pool,b,sizeof b)) return false;
+    memcpy(&base,b+VL_POOL_BASE,8);
+    memcpy(&stride,b+VL_POOL_STRIDE,4);
+    memcpy(&flags_va,b+VL_POOL_FLAGS,8);
+    memcpy(&mask,b+VL_POOL_MASK,4);
+    if (base<0x400000 || flags_va<0x400000 || !ufo_read(&u->n,flags_va+(uint64_t)i*4,&flags,4) ||
+        (~flags&mask) || (flags&0x7fe0000u)!=(h&0xfffe0000u) ||
+        !ufo_read(&u->n,base+(uint32_t)(i*stride)+VL_CARRIER_POS,at,16)) return false;
+    *pos=vl_decode(at);
+    return finite_vec(*pos);
+}
+
+// The rows not deleted in m, each a configured row of this volley still as written: their count,
+// -1 if one is anyone else's (or unreadable).
+static int vl_live_ours(Ufo *u, const VlMgr *m) {
+    if (m->len>VL_SCAN || m->len>m->cap) return -1;
+    int n=0;
+    for (uint32_t i=0;i<m->len;i++) {
+        uint8_t row[VL_ROW];
+        if (vl_row(u,m,(int32_t)i,row)!=1) return -1;
+        if (row[VL_M_DELETED]) continue;
+        int k=0;
+        while (k<UFO_VLIGHTS && u->vl_idx[k]!=(int32_t)i) k++;
+        if (k==UFO_VLIGHTS || !(u->vl_set>>k&1) || !vl_mine(u,k,row)) return -1;
+        n++;
+    }
+    return n;
+}
+
+// The lock's engine task (vl_adopt). The carrier stays where the session's first light was made
+// (ufo_natives.h UFO_VL_POOL): farther than VL_MOVE_DIST from the player it is first moved to the
+// player, in the same script-thread call as the task (OP_VL_MOVE), so the task rebuilds every S
+// around it and re-registers it there. Never in photo mode, never with a deferred entry or a live
+// row that is not this volley's: then the carrier is kept (logged) and the task runs as before.
+static int vl_lock_flush(Ufo *u) {
+    Vec me=u->ppos_ok ? u->ppos : u->lock_g.pos[0], at;
+    VlMgr m;
+    int flush=0;
+    bool done=false;
+    u->vl_moved=0;
+    u->vl_carrier_d=-1;
+    bool known=u->n.move_ok && finite_vec(me) && vl_manager(u,&m) && m.h==u->vl_mgr && m.state!=2 &&
+               vl_carrier(u,m.carrier,&at);
+    float d=known ? sqrtf(distance2(at,me)) : 0;
+    if (known && d>VL_MOVE_DIST) {
+        const char *why=NULL;
+        int live=0;
+        if (m.deferred) why="deferred";
+        else if ((live=vl_live_ours(u,&m))<=0) why="foreign";
+        else {
+            uint8_t enc[16];
+            vl_encode(me,enc);
+            flush=ufo_vl_move(&u->n,m.carrier,(uint32_t)live,enc);
+            // Moved, or refused as a flush would be (no manager, photo mode, the round trip failed).
+            done=flush==VL_FLUSH_RAN || flush==VL_FLUSH_NO_MANAGER || flush==VL_FLUSH_PHOTO || flush<0;
+            u->vl_moved=flush==VL_FLUSH_RAN;
+            if (!done) why=flush==VL_MOVE_CARRIER ? "carrier" : flush==VL_MOVE_ROWS ? "rows" :
+                           flush==VL_MOVE_CLEAN ? "clean" : "off";
+        }
+        if (why) phone_log("UFO: vlight carrier kept reason=%s carrier=0x%x d=%.0f",why,m.carrier,d);
+        else phone_log("UFO: vlight carrier move carrier=0x%x from=%.0f,%.0f,%.0f d=%.0f rows=%d status=%d",
+                       m.carrier,at.x,at.y,at.z,d,live,flush);
+    }
+    if (!done) flush=ufo_vl_flush(&u->n);
+    if (u->n.move_ok && finite_vec(me) && vl_manager(u,&m) && m.h==u->vl_mgr && vl_carrier(u,m.carrier,&at))
+        u->vl_carrier_d=sqrtf(distance2(at,me));
+    return flush;
+}
+
 // Takes the indices the creates returned (ret, creates of them: one spot per beam, then the
 // primary's capsule) as this volley's rows, once the manager is still m and each index is in
 // range, distinct and not deleted; then configures them in the hour's band, runs the engine task
 // once (the frame graph does not in free roam: OP_VL_FLUSH) and makes them volumetric right away
 // (vl_settle; without the flush the charge ticks keep waiting for the engine). False only if the
 // setters' round trip failed (the rows stay listed for the cleanup).
-static bool vl_adopt(Ufo *u, const VlMgr *m, const UfoBeam *plan, int nb, const uint64_t (*ret)[3], int creates) {
+#if defined(__GNUC__) || defined(__clang__)
+#define UFO_NOINLINE __attribute__((noinline))
+#else
+#define UFO_NOINLINE
+#endif
+
+static UFO_NOINLINE bool vl_adopt(Ufo *u, const VlMgr *m, const UfoBeam *plan, int nb, const uint64_t (*ret)[3], int creates) {
     VlMgr now;
     if (!vl_manager(u,&now) || now.h!=m->h) {
         phone_log("UFO: vlight manager changed during the create (%llx -> %llx), rows left alone",
@@ -2075,7 +2220,7 @@ static bool vl_adopt(Ufo *u, const VlMgr *m, const UfoBeam *plan, int nb, const 
     u->vl_spots=spots;
     u->vl_t=ufo_now();
     u->vl_done=false;
-    u->vl_flush=ufo_vl_flush(&u->n);
+    u->vl_flush=vl_lock_flush(u);
     if (u->vl_flush==VL_FLUSH_RAN) vl_settle(u);
     return true;
 }
@@ -2148,34 +2293,63 @@ static void vl_settle(Ufo *u) {
     u->vl_dirty_ok=ok;
     u->vl_svol=vol;
     phone_log("UFO: vlight lock count=%d spots=%d caps=%d dirty_ok=%d s_vol=%d mode=%s tries=%d ms=%d flush=%d "
-              "hour=%d band=%s%s",
+              "hour=%d band=%s carrier_d=%.0f moved=%d%s",
               u->vl_n,spots,caps,ok,vol,style_names[u->style],u->vl_tries,(int)((now-u->vl_t)*1000+0.5),
-              u->vl_flush,u->hour,bands[u->vl_band].name,mgr ? "" : " manager=changed");
+              u->vl_flush,u->hour,bands[u->vl_band].name,u->vl_carrier_d,u->vl_moved,mgr ? "" : " manager=changed");
     if (first.k>=0)
         phone_log("UFO: vlight idx=%d dirty=%u/%u s=0x%llx rtype=%u flags=0x%x->0x%x vol=%.0f dist=%.1f",
                   u->vl_idx[first.k],first.d0,first.d1,(unsigned long long)first.s,first.rtype,first.before,
                   first.after,first.v,u->beam_dist);
 }
 
-// Scene 16 failed before b_fire: the strike waits VOLLEY_CHARGE from here, so nothing is struck
-// unbeamed. Its vehicle had its beam from the lock; if the lock made none, it gets its own spot
-// and core now (and the vortex if it has none), never anything but managed lights and particles.
-static void scene16_fallback(Ufo *u, Guid car) {
-    int c=-1;
-    for (int i=0;i<u->volley_n && c<0;i++) if (same(u->volley[i].id,car)) c=i;
-    if (!u->vl_n && c>=0 && beamed(u)) {
-        UfoBeam plan[BEAM_MAX];
-        VlMgr m;
-        UfoCall calls[2+UFO_VLIGHTS];
-        uint64_t r[2+UFO_VLIGHTS][3];
-        int nb=plan_beams(u,c,plan), count=vortex_calls(u,calls), vortex=count ? 1 : -1;
-        int creates=nb && vl_guard(u,&m) ? vl_create_calls(nb,calls+count) : 0, at=count;
-        count+=creates;
-        if (count && batch_all(u,calls,count,r)) {
-            if (vortex>=0 && (int32_t)r[vortex][0]>0) u->fx_loop[LOOP_VORTEX]=(int32_t)r[vortex][0];
-            if (creates) vl_adopt(u,&m,plan,nb,(const uint64_t (*)[3])(r+at),creates);
+// Sample fresh hull lamps and live target positions, then create and light the volley's
+// managed volumetric beams right now (used when Scene 16 enters its vehicle beam or falls back,
+// so moving vehicles are hit at their current position instead of where they were 1-2 s earlier).
+static UFO_NOINLINE void vl_fire_beams(Ufo *u) {
+    if (u->vl_n || !beamed(u) || u->volley_n<=0) return;
+    UfoBeam plan[BEAM_MAX];
+    VlMgr m;
+    enum { MAX=1+8+UFO_VOLLEY+2+UFO_VLIGHTS };
+    UfoCall calls[MAX];
+    uint64_t r[MAX][3];
+    int count=0, ship_at=count;
+    calls[count++]=UCALL(U_POS,G(u->ship),0);
+    int lamps_at=count;
+    for (int j=0;j<8;j++) calls[count++]=UCALL(U_WORLD_OFFSET,G(u->ship),V(laser_lamps[j]));
+    int pos_at=count;
+    for (int i=0;i<u->volley_n;i++) calls[count++]=UCALL(U_POS,G(u->volley[i].id),0);
+    int v=vortex_calls(u,calls+count), vortex=v ? count+1 : -1;
+    count+=v;
+    int nb=u->volley_n<BEAM_MAX ? u->volley_n : BEAM_MAX;
+    int at=count, creates=nb && vl_guard(u,&m) ? vl_create_calls(nb,calls+count) : 0;
+    count+=creates;
+    if (!batch_all(u,calls,count,r)) return;
+    Vec sp=vec_of(r[ship_at]);
+    if (finite_vec(sp)) u->fly=sp;
+    u->emit_ok=0;
+    for (int j=0;j<8;j++) {
+        Vec q=vec_of(r[lamps_at+j]);
+        if (finite_vec(q) && (q.x || q.y || q.z) && distance2(q,u->fly)<=20.0f*20.0f) {
+            u->emit[j]=q;
+            u->emit_ok|=1<<j;
         }
     }
+    for (int i=0;i<u->volley_n;i++) {
+        Vec q=vec_of(r[pos_at+i]);
+        if (finite_vec(q)) u->volley[i].pos=q;
+    }
+    if (vortex>=0 && (int32_t)r[vortex][0]>0) u->fx_loop[LOOP_VORTEX]=(int32_t)r[vortex][0];
+    if (creates) {
+        int made=plan_beams(u,-1,plan);
+        if (made>0) vl_adopt(u,&m,plan,made,(const uint64_t (*)[3])(r+at),creates);
+    }
+}
+
+// Scene 16 failed or ended before its vehicle beam: refresh live target positions, slam on the
+// managed-light beams and vortex, and strike VOLLEY_CHARGE s later.
+static void scene16_fallback(Ufo *u, Guid car) {
+    (void)car;
+    vl_fire_beams(u);
     u->locked=ufo_now();
     u->fx_pulsed=false;
     phone_log("UFO: scene16 fallback beams=%d vlights=%d vortex=%d",u->vl_spots,u->vl_n,u->fx_loop[LOOP_VORTEX]>0);
@@ -2309,10 +2483,21 @@ static int scene16_step(Ufo *u) {
         break;
     default: {
         double fired=now-u->s16_fire;
-        if (beam) u->s16_vseen=true;
-        if ((u->s16_vseen && !beam) || finished || (!u->s16_vseen && fired>=S16_FIRE_MAX) || fired>=S16_BEAM_MAX) {
-            phone_log("UFO: scene16 beam done vehicle_seen=%d finished=%d fired_ms=%d",u->s16_vseen,finished,
-                      (int)(fired*1000+0.5));
+        if (beam && !u->s16_vseen) {
+            u->s16_vseen=true;
+            vl_fire_beams(u);
+        }
+        bool hold_done=u->s16_vseen && u->vl_n && ufo_now()-u->vl_t>=S16_BEAM_HOLD;
+        if ((u->s16_vseen && (!beam || hold_done)) || finished || !running ||
+            (!u->s16_vseen && fired>=S16_FIRE_MAX) || fired>=S16_BEAM_MAX) {
+            phone_log("UFO: scene16 beam done vehicle_seen=%d finished=%d running=%d fired_ms=%d",
+                      u->s16_vseen,finished,running,(int)(fired*1000+0.5));
+            if (!u->vl_n && !u->s16_vseen) {
+                Guid target=u->s16_target;
+                close_scene16(u);
+                scene16_fallback(u,target);
+                return u->n.owner_lost ? -1 : 1;
+            }
             return 0;
         }
         break;
@@ -2857,7 +3042,7 @@ static bool cancel_volley(Ufo *u) {
 // vehicle target is hoisted in the next: both gravity switches off, LIFT_VZ up and LIFT_OUT away
 // from the player, a slow spin. Lifted vehicles are listed before their batch goes out, so a
 // failed round trip still restores them (release at the strike, a cancel, teardown or the reaper).
-static bool lock(Ufo *u) {
+static UFO_NOINLINE bool lock(Ufo *u) {
     bool ok[UFO_VOLLEY];
     int n=volley_check(u,ok,&u->lock_g);
     if (!n) return cancel_volley(u);
@@ -2886,7 +3071,9 @@ static bool lock(Ufo *u) {
         count+=v;
     }
     at=count;
-    creates=nb && vl_guard(u,&m) ? vl_create_calls(nb,calls+count) : 0;
+    // When Scene 16 opened, defer managed volumetric beams until its vehicle beam actually fires
+    // (vl_fire_beams) so moving cars are beamed at their live position rather than 1-2 s early.
+    creates=nb && !scene && vl_guard(u,&m) ? vl_create_calls(nb,calls+count) : 0;
     count+=creates;
     bool sent=batch_all(u,calls,count,r);
     if (sent && vortex>=0 && (int32_t)r[vortex][0]>0) u->fx_loop[LOOP_VORTEX]=(int32_t)r[vortex][0];
@@ -2933,7 +3120,7 @@ static bool lock(Ufo *u) {
 // a vehicle, or one closer than 12 m (vehicles) / 4 m (peds) to a protected entity is
 // dropped. The player gate and roof run every 0.5 s (advance); the lock ran the full check.
 // Returns the targets left, -1 if the round trip failed.
-static int recheck(Ufo *u, bool ok[UFO_VOLLEY]) {
+static UFO_NOINLINE int recheck(Ufo *u, bool ok[UFO_VOLLEY]) {
     Guard *g=&u->lock_g;
     enum { MAX=9+2+UFO_VOLLEY*3 };
     UfoCall calls[MAX];
@@ -2989,7 +3176,7 @@ static int recheck(Ufo *u, bool ok[UFO_VOLLEY]) {
 // particles only (no explosion event: a custom blast is not guaranteed harmless,
 // re-codex-beam\REPORT.md 3); a last sky bolt; a strong shake.
 #define IMPACT_SPARKS 3
-static bool strike(Ufo *u) {
+static UFO_NOINLINE bool strike(Ufo *u) {
     stop_sound(u,1);
     bool ok[UFO_VOLLEY];
     int n=recheck(u,ok);
@@ -3090,8 +3277,9 @@ static bool charge(Ufo *u) {
         int s=scene16_step(u);
         if (s<0) return false;
         if (s>0) return true;
+        return strike(u);
     }
-    if (ufo_now()-u->locked<VOLLEY_CHARGE) return true;
+    if (ufo_now()-u->locked<charge_time(u)) return true;
     return strike(u);
 }
 

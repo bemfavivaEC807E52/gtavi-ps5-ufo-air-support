@@ -14,7 +14,7 @@ Open **UFO 空援** on your in-game iFruit phone outdoors and press Cross to cal
 - **Native RAGE 9 Volumetric Lasers & Alien VFX**: Fires up to 8 simultaneous managed volumetric spotlights with a bright capsule core on the primary target, paired with an under-hull crackling energy vortex (`portal_lightning`), mode-matched audio, and ground/airborne impact bursts.
 - **5 Selectable Effect Modes**: Switch in Settings between *Random (随机)* (picks among the three non-story styles each wave), *Laser & Lightning (激光天雷)*, *Anti-Gravity (反重力)* (no lasers or vortex), *Double Purge (双满贯)*, and *Story Beam (剧情光束)*.
 - **Daytime Overcast Atmosphere**: During daytime (`06:00–19:59`), smoothly transitions into `overcastdark` (falling back to `overcast`) so hull glow and volumetric beams stand out in daylight, then transitions back to the forecast on departure. Night skies are untouched, weather changes are skipped when another system owns or freezes the sky, and `overcastdark` may include light rain.
-- **Full-Spectrum Threat Tracking**: Locks up to 16 targets per volley within 60 / 80 / 100 m — pursuing police vehicles, flying police helicopters, abandoned cop cars, and actively hostile NPCs on foot.
+- **Full-Spectrum Threat Tracking**: Locks up to 16 targets per volley within 60 / 80 / 100 m — pursuing police vehicles, flying police helicopters, abandoned cop cars, and actively hostile NPCs on foot (including Stash House / stronghold gunmen actively in combat).
 - **Anti-Clipping Flight & Safety Rules**: Probes rooftops and skyscrapers below the hull to clear tall buildings. Never targets the player, partner, personal/current vehicle, mission entities, or non-hostile civilians. Vehicle targets keep at least 12 m horizontal separation from protected entities; foot targets keep at least 4 m separation from the player and partner.
 
 ## Requirements
@@ -104,7 +104,7 @@ Outputs in `build/`:
 ## Development & Test Tools
 
 - **Compilers & SDKs**: MSYS2 `clang` / `lld` / `llvm-objcopy`, PS5 Payload SDK (`prospero-clang`), FruitBasket SDK v0.3.3 (`phonekit` UI layout compiler & `desktop/phone.c` mock host), Python 3 + Pillow + NumPy (`layout.py`, `scripts/make_icon.py`).
-- **Automated Test Suite**: Custom C host test harness (`tests/test_ufo_core.c`) covering **33 test groups** (target filtering, helicopter driver discovery, 12 m vehicle / 4 m foot safety bubbles, 4 KiB page-split memory safety, anti-building-clipping probes, volumetric managed-light lifecycle & flush, PTFX ordering, 3-band day/dusk/night exposure, weather overcast & restore reaper, and hover-audio reaper), plus `sha256sum -c build/SHA256SUMS` integrity verification.
+- **Automated Test Suite**: Custom C host test harness (`tests/test_ufo_core.c`) covering **34 test groups** (target filtering, active world-activity combatant detection, helicopter driver discovery, 12 m vehicle / 4 m foot safety bubbles, 4 KiB page-split memory safety, anti-building-clipping probes, volumetric managed-light lifecycle / flush / long-distance carrier relocation, PTFX ordering, 3-band day/dusk/night exposure, weather overcast & restore reaper, and hover-audio reaper), plus `sha256sum -c build/SHA256SUMS` integrity verification.
 
 ## License & Attribution
 

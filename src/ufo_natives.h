@@ -72,6 +72,36 @@
 // time: these 16 bytes, and +0x11 `mov r13,[rip+...]` resolving to UFO_VL_MGR.
 #define UFO_VL_FLUSH UINT32_C(0x06b85190)
 #define UFO_VL_FLUSH_SITE 0x11
+// Iteration 11: the carrier H+48 follows the player. G06785190 takes the S origin from the carrier
+// itself while its handle is live (+25..+A2: the pool [0DCEBCB0] = {+0 base, +8 u32 stride, +20 the
+// u32 flags, +28 u32 mask}; live when every mask bit is set in flags[h & 1FFFF] and flags & 7FE0000
+// == h & FFFE0000; the entity base + index * stride; the origin its +70 decoded), and the engine
+// makes the carrier only where the first light of a session was made (the light create G06C92710
+// -> G053A24B0 -> G063AC850 at the focus entity, only while the handle is dead; only photo mode's
+// exit G06C92AE0 ever destroys it, G02B080E0). PID 222 22:53: carrier 0x100ad1 stayed downtown while the
+// player drove kilometres to a stash house, every S was rebuilt kilometres from its beam and no
+// beam rendered there. The same task, only for a live carrier and once a rebuilt row had +80 == 1
+// (the position and direction setters set it: every volley's rows), then re-encodes that origin
+// into +70 and calls the entity's world update [vtbl+1A8] (G00362840: queued while off the main
+// thread), G0017F8A0, [vtbl+1C8] and G0017CAD0 (+1AC..+23A): the write-then-update order of the
+// engine's own moves (SetMatrix G03719821 and 7 other sites write +70, then call [vtbl+1A8]).
+// OP_VL_MOVE stores +70 in that encoding (+70/+74 the x/y remainders, +78 z, +7C/+7E the int16
+// sectors x/32 and y/32 truncated toward zero; decoded sector * 32 + remainder) right before the
+// task, in the same script-thread call: the task itself rebuilds each S around the new origin and
+// re-registers the carrier. No entity made or destroyed, no handle changed, no S re-parented.
+// Verified at run time: both blocks of the task and the four constants they name (rodata).
+#define UFO_VL_POOL UINT64_C(0x0E0EBCB0)
+#define UFO_VL_CARRIER_AT 0x25
+#define UFO_VL_CARRIER_LEN 125
+#define UFO_VL_REFRESH_AT 0x1AC
+#define UFO_VL_REFRESH_LEN 142
+#define UFO_VL_QMASK UINT64_C(0x09EAAED0)    // the decode's vpshufb mask (the int16 sectors at +7C/+7E)
+#define UFO_VL_QSCALE UINT64_C(0x09EABB80)   // its scale {32, 32, 0, 0}
+#define UFO_VL_Q32 UINT64_C(0x0A07E004)      // the encode's 32.0 (rcpps + one Newton step, truncated)
+#define UFO_VL_Q1 UINT64_C(0x0A07A2DC)       // its 1.0
+#define UFO_VL_SECTOR 32.0f
+enum { VL_POOL_BASE=0x00, VL_POOL_STRIDE=0x08, VL_POOL_FLAGS=0x20, VL_POOL_MASK=0x28, VL_POOL_BYTES=0x30,
+       VL_CARRIER_POS=0x70 };
 enum {
     VL_H_STATE=0x00, VL_H_PRESETS=0x10, VL_H_NPRESETS=0x18, VL_H_CAP=0x20, VL_H_LEN=0x24, VL_H_ROWS=0x28,
     VL_H_DEFERRED=0x3C, VL_H_CARRIER=0x48, VL_H_BYTES=0x50, VL_PRESET_SIZE=0x2C0, VL_PRESET_FLAGS=0x150,
@@ -153,10 +183,15 @@ enum {
     UFO_OP_BATCH = 5,
     UFO_OP_PHONE_LATCH = 7,
     UFO_OP_CHASE = 8,
-    UFO_OP_VL_FLUSH = 9
+    UFO_OP_VL_FLUSH = 9,
+    UFO_OP_VL_MOVE = 10
 };
-// OP_VL_FLUSH ret[1]: 1 ran (ret[0] its bool), else why not.
-enum { VL_FLUSH_RAN=1, VL_FLUSH_NO_MANAGER=0x200, VL_FLUSH_PHOTO=0x202 };
+// OP_VL_FLUSH ret[1]: 1 ran (ret[0] its bool), else why not. OP_VL_MOVE: the same, 1 once the
+// carrier was moved and the task ran; else nothing written: 0x203 the carrier is not the one read
+// (or dead), 0x205 a deferred entry or a live row count other than ours, 0x206 a live row the task
+// would not rebuild (both bytes clear) or none with +80 == 1 (no re-registration would follow).
+enum { VL_FLUSH_RAN=1, VL_FLUSH_NO_MANAGER=0x200, VL_FLUSH_PHOTO=0x202,
+       VL_MOVE_CARRIER=0x203, VL_MOVE_ROWS=0x205, VL_MOVE_CLEAN=0x206 };
 
 // OP_CHASE: up to UFO_CHASE_MAX 16-byte records at scratch+S_CHASE, run in order on the
 // script thread in one round trip. Each copies len (1..256) bytes from base+add to
@@ -201,6 +236,10 @@ extern const UfoHashSite ufo_hash_sites[UFO_HASH_SITES];
 // The engine task UFO_VL_FLUSH runs (OP_VL_FLUSH): its first 16 bytes and, at +UFO_VL_FLUSH_SITE,
 // `mov r13,[rip+disp]` naming UFO_VL_MGR.
 extern const uint8_t ufo_vl_flush_code[16], ufo_vl_flush_site[7];
+// OP_VL_MOVE (iteration 11): the task's carrier lookup and decode (+UFO_VL_CARRIER_AT), its refresh
+// (+UFO_VL_REFRESH_AT), the decode's mask and scale.
+extern const uint8_t ufo_vl_task_carrier[UFO_VL_CARRIER_LEN], ufo_vl_task_refresh[UFO_VL_REFRESH_LEN];
+extern const uint8_t ufo_vl_qmask[16], ufo_vl_qscale[16];
 
 typedef struct {
     int pid;
@@ -210,8 +249,8 @@ typedef struct {
     bool verified, rejected, cleanup, owner_lost, audio_timeout, pin_slow;
     // The optional handler groups verified (prologue and hash site): looped particle effects,
     // managed lights, the clock's hour, the weather; flush_ok: the managed lights' engine task
-    // (UFO_VL_FLUSH).
-    bool fxl_ok, vl_ok, clock_ok, wx_ok, flush_ok;
+    // (UFO_VL_FLUSH); move_ok: its carrier blocks and encoding as OP_VL_MOVE expects (iteration 11).
+    bool fxl_ok, vl_ok, clock_ok, wx_ok, flush_ok, move_ok;
     const atomic_bool *cancel;
     bool task_reported;
     const char *guard_role, *guard_step, *near_step;
@@ -273,6 +312,11 @@ bool ufo_batch(UfoNative *n, const UfoCall *calls, int count, uint64_t ret[][3])
 // OP_VL_FLUSH status (no manager, photo mode), 0 if not verified (n->flush_ok) or -1 if the round
 // trip failed.
 int ufo_vl_flush(UfoNative *n);
+// The carrier moved, then the task, in one script-thread call (OP_VL_MOVE): carrier the handle read
+// from H+48, live the rows not deleted (all ours), at the 16 bytes for its +70. VL_FLUSH_RAN once
+// moved, another status (nothing written), 0 if not verified (n->move_ok) or -1 if the round trip
+// failed.
+int ufo_vl_move(UfoNative *n, uint32_t carrier, uint32_t live, const uint8_t at[16]);
 // The clearance probes' result area: UFO_CLEAR_PROBES blocks of 0x40 bytes (hit32 at +0, the
 // hit point at +0x10, the normal at +0x20, the entity at +0x30: GET_SHAPE_TEST_RESULT).
 #define UFO_CLEAR_PROBES 5

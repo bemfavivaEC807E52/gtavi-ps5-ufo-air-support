@@ -43,7 +43,7 @@ static void publish(Ufo *u) {
 
 static void *run(void *unused) {
     (void)unused;
-    Ufo core;
+    static Ufo core;
     ufo_init(&core,&app.cancel);
     core.disarmed=&app.disarmed;
     core.call_pending=&app.call_pending;
@@ -103,7 +103,7 @@ static void render(void) {
 }
 
 void app_init(void) {
-    Ufo boot;
+    static Ufo boot;
     ufo_init(&boot,&app.cancel);
     app.view=boot.view;
     app.prefs=ufo_prefs((UfoPrefs){
@@ -112,8 +112,20 @@ void app_init(void) {
         phone_pref_int("scene7",0),phone_pref_int("auto_call",0),phone_pref_int("effect_mode",0)});
     app.refocus_at=-1;
     app.shown=phone_shown()==1;
-    app.started=pthread_create(&app.thread,NULL,run,NULL)==0;
-    if (!app.started) snprintf(app.view.phase,sizeof app.view.phase,"空援线程启动失败");
+    // PS5 secondary pthreads default to a 64 KiB stack; reserve 512 KiB for the worker loop.
+    enum { WORKER_STACK=512*1024 };
+    pthread_attr_t attr;
+    int err=pthread_attr_init(&attr);
+    if (!err) {
+        err=pthread_attr_setstacksize(&attr,WORKER_STACK);
+        if (!err) err=pthread_create(&app.thread,&attr,run,NULL);
+        pthread_attr_destroy(&attr);
+    }
+    app.started=err==0;
+    if (!app.started) {
+        phone_log("UFO: worker thread start failed err=%d",err);
+        snprintf(app.view.phase,sizeof app.view.phase,"空援线程启动失败");
+    }
     render();
 }
 

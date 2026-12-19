@@ -97,6 +97,10 @@ struct Ufo {
     // (ufo_core.c bands), read with the hull glow; vl_band: the band this volley's rows were set in.
     int vl_flush, hour, band, vl_band;
     bool vl_flush_due;   // a release whose flush did not run (vl_dark asks again)
+    // Iteration 11 (ufo_core.c vl_lock_flush): the lock moved the managed lights' carrier to the
+    // player (vl_moved), the carrier's distance from the player after the task (-1: unknown).
+    int vl_moved;
+    float vl_carrier_d;
     bool glow_logged, bolt_held;
     bool hour_known;     // the hour came from the clock: only then is the sky touched (wx_arrive)
     // The primary beam (the capsule's and the emitter arc's): from, direction, length.

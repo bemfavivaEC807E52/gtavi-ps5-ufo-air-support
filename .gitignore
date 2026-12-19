@@ -1,5 +1,6 @@
 # Build outputs & generated headers
 build/
+dist/
 *.o
 *.elf
 *.bin

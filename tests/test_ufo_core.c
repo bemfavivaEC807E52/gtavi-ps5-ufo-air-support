@@ -22,7 +22,12 @@ enum { CTL=0x11000000, SCR=0x12000360, BATCH=SCR+0x1000, CLEAR=SCR+0x3800, THUNK
        // change), its presets, each generation of its rows array (a grow moves it; row 0 sits 0xC0
        // short of a page end, so rows straddle pages), each row's source light S.
        VLH=0x22000000, VLH2=0x22010000, VLP=0x22020000, VLROWS=0x22100000, VLROW0=0xF40, VLS=0x22400000,
-       VL_MAXROWS=64, VL_SSTRIDE=0x200 };
+       VL_MAXROWS=64, VL_SSTRIDE=0x200,
+       // Iteration 11: the carrier pool ([UFO_VL_POOL]), its flags, its entities (VL_ESTRIDE each);
+       // a live slot has the mask bit VL_LIVE and its generation (bits 17-26).
+       VLPOOL=0x22800000, VLFLAGS=0x22810000, VLENT=0x22900000, VL_ESTRIDE=0x100 };
+#define VL_LIVE 0x40000000u
+#define VL_FAKE_DRAW 300.0f   // a light farther than this from the player, or from its carrier, is not drawn
 #define HELI_MODEL UINT64_C(0x1A2B3C4D5E6F7081)
 // The story thread's phone chain in the fake's memory (offsets from PHM; ufo_phone_probe).
 enum { PH_OWNER=0x400, PH_ROOT=0x800, PH_TAB=0xA00, PH_SHP=0xB00, PH_GBLK=0x1000, PH_BASE=0x100,
@@ -123,6 +128,17 @@ static struct {
     bool snd_held[3], snd_on[3];
     int snd_stops, snd_frees, bank_frees;
     int vl_spot_max, vl_cap_max, vl_svol;   // most spots / cores shown at once; volumetric S at the strike
+    // Iteration 11: the carrier H+48 (handle, its +70 bytes, where the world last registered it: the
+    // task's refresh; dead: its slot freed), H+3C; OP_VL_MOVE calls, moves, plain flushes, refreshes;
+    // what the op meets (vl_inject 1 a foreign row, 2 the carrier replaced, 3 photo mode, 4 our rows
+    // clean); what the first SHOW 1 brings (vl_after 1 photo mode, 2 a foreign row); the move's blocks
+    // or constants changed; rows of ours drawn at the strike; S origins of the last rebuild.
+    uint32_t vl_carrier, vl_deferred;
+    uint8_t vl_cenc[16];
+    Vec vl_creg, vl_origin;
+    bool vl_cdead;
+    int vl_move_calls, vl_moves, vl_plain, vl_refreshes, vl_inject, vl_after, move_corrupt, vl_drawn;
+    uint8_t vl_written[16];   // the 16 bytes the last OP_VL_MOVE stored at +70
     unsigned vl_ms;                         // the last SHOW 1
     int site_corrupt, site_reads;           // ufo_hash_sites: that handler's hash one bit off
     // The looped effects (FX_LOOP handles), the one-shots by kind, USE-right-before-start.
@@ -194,12 +210,12 @@ uint64_t ufo_test_alloc(const char *tag, uint32_t len) {
 }
 uint64_t ufo_test_code_alloc(const char *tag, uint32_t len, uint64_t near) {
     worker();
-    assert(!strcmp(tag,"ufo.vmthunk.v7") && len>0 && len<=2560 && near==0);
+    assert(!strcmp(tag,"ufo.vmthunk.v8") && len>0 && len<=2560 && near==0);
     return w.missing_thunk ? 0 : THUNK_VA;
 }
 int ufo_test_code_write(const char *tag, uint32_t off, const void *bytes, uint32_t n, const void *old) {
     worker();
-    assert(!strcmp(tag,"ufo.vmthunk.v7") && off==0 && bytes && n>0 && n<=2560 && old==NULL);
+    assert(!strcmp(tag,"ufo.vmthunk.v8") && off==0 && bytes && n>0 && n<=2560 && old==NULL);
     return w.missing_thunk ? PH_CODE_BUSY : PH_CODE_OK;
 }
 
@@ -236,6 +252,30 @@ static float vdot(Vec a, Vec b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
 static uint64_t vl_rows_va(uint32_t gen) { return VLROWS+(uint64_t)gen*0x10000+VLROW0; }
 static uint64_t vl_s_va(unsigned i) { return VLS+(uint64_t)i*VL_SSTRIDE; }
 static float vl_f(unsigned i, unsigned off) { float f; memcpy(&f,w.vl_s[i]+off,4); return f; }
+// The carrier's +70 as the task reads it (G06785190 067851FE..0678522D: int16 sectors at +7C/+7E,
+// sector * 32 + remainder fused) and writes it back (0678535B..067853AD: truncated toward zero, the
+// remainder p - t * 32 fused, z kept).
+static Vec tq_decode(const uint8_t at[16]) {
+    float fx, fy, z;
+    int16_t sx, sy;
+    memcpy(&fx,at,4); memcpy(&fy,at+4,4); memcpy(&z,at+8,4); memcpy(&sx,at+12,2); memcpy(&sy,at+14,2);
+    return (Vec){fmaf((float)sx,32.0f,fx),fmaf((float)sy,32.0f,fy),z,0};
+}
+static void tq_encode(Vec p, uint8_t at[16]) {
+    float tx=truncf(p.x*0.03125f), ty=truncf(p.y*0.03125f), fx=fmaf(-tx,32.0f,p.x), fy=fmaf(-ty,32.0f,p.y);
+    int16_t sx=(int16_t)tx, sy=(int16_t)ty;
+    memcpy(at,&fx,4); memcpy(at+4,&fy,4); memcpy(at+8,&p.z,4); memcpy(at+12,&sx,2); memcpy(at+14,&sy,2);
+}
+static uint32_t vl_cidx(void) { return w.vl_carrier&0x1ffff; }
+static bool vl_clive(void) { return vl_cidx()!=0x1ffff && !w.vl_cdead; }
+static uint32_t vl_cflags(uint32_t i) { return i==vl_cidx() && vl_clive() ? VL_LIVE|(w.vl_carrier&0x7fe0000u) : 0; }
+static Vec vl_cpos(void) { return tq_decode(w.vl_cenc); }
+static void vl_carrier_at(Vec p) { tq_encode(p,w.vl_cenc); w.vl_creg=vl_cpos(); }
+// A live carrier is registered where its +70 says: nothing moves it without the task's refresh.
+static bool vl_registered(void) {
+    Vec c=vl_cpos();
+    return !vl_clive() || (w.vl_creg.x==c.x && w.vl_creg.y==c.y && w.vl_creg.z==c.z);
+}
 // Rows not deleted, anyone's (what LIGHT_COUNT / LIGHT_RELEASE answer).
 static int vl_active(void) {
     int n=0;
@@ -282,7 +322,8 @@ static int vl_read(uint64_t addr, void *p, uint32_t size) {
     }
     if (addr==VLH || addr==VLH2) {
         assert(size==VL_H_BYTES && addr==w.vl_h);   // only the manager [UFO_VL_MGR] names now
-        uint32_t carrier=0x5a1d;
+        uint32_t carrier=w.vl_carrier;
+        memcpy(b+VL_H_DEFERRED,&w.vl_deferred,4);
         memcpy(b+VL_H_STATE,&w.vl_state,4);
         put(b,VL_H_PRESETS,VLP);
         memcpy(b+VL_H_NPRESETS,&w.vl_npresets,2);
@@ -319,6 +360,27 @@ static int vl_read(uint64_t addr, void *p, uint32_t size) {
         memcpy(p,w.vl_s[i]+o,size);
         return PHONE_GAME_OK;
     }
+    // Iteration 11: the carrier pool (G06785190 067851C2..067851FE), read only as the task reads it.
+    if (addr==UFO_VL_POOL) { assert(size==8); put(p,0,VLPOOL); return PHONE_GAME_OK; }
+    if (addr==VLPOOL) {
+        uint32_t stride=VL_ESTRIDE, mask=VL_LIVE;
+        assert(size==VL_POOL_BYTES);
+        put(b,VL_POOL_BASE,VLENT); memcpy(b+VL_POOL_STRIDE,&stride,4);
+        put(b,VL_POOL_FLAGS,VLFLAGS); memcpy(b+VL_POOL_MASK,&mask,4);
+        return PHONE_GAME_OK;
+    }
+    if (addr>=VLFLAGS && addr<VLFLAGS+0x20000*4) {
+        assert(size==4 && !((addr-VLFLAGS)&3));
+        uint32_t f=vl_cflags((uint32_t)((addr-VLFLAGS)/4));
+        memcpy(p,&f,4);
+        return PHONE_GAME_OK;
+    }
+    if (addr>=VLENT && addr<VLENT+UINT64_C(0x20000)*VL_ESTRIDE) {
+        uint64_t o=addr-VLENT;
+        assert(size==16 && o%VL_ESTRIDE==VL_CARRIER_POS && o/VL_ESTRIDE==vl_cidx() && vl_clive());
+        memcpy(p,w.vl_cenc,16);
+        return PHONE_GAME_OK;
+    }
     return VL_NOT_MINE;
 }
 // The engine task G06785190: each row with +81 set or +80 == 1 rebuilt into its S from scratch
@@ -327,10 +389,18 @@ static int vl_read(uint64_t addr, void *p, uint32_t size) {
 // both bytes cleared. It runs on an OP_VL_FLUSH, and on its own only in photo mode (H+0 == 2,
 // each OP_BATCH: a frame went by). vl_bad_rtype: S comes out a point light.
 enum { VL_S_POWER=0x2C };
+// Iteration 11: the S origin is the live carrier's +70 (else the focus entity: the player), each S
+// at its row's position less the origin (S+10); a live carrier with a rebuilt +80 == 1 row is
+// re-encoded where it is and re-registered there (0678533C..067853CA).
+enum { VL_S_REL=0x10 };
 static void vl_process(void) {
+    bool live=vl_clive(), refresh=false;
+    Vec origin=live ? vl_cpos() : w.e[ME].pos;
+    w.vl_origin=origin;
     for (unsigned i=0;i<w.vl_len;i++) {
         struct VlRow *r=&w.vl[i];
         if (!r->d1 && r->d0!=1) continue;
+        refresh|=r->d0==1;
         uint8_t *s=w.vl_s[i];
         uint32_t flags=0x2004000u|(r->preset<w.vl_npresets ? w.vl_preset_flags[r->preset] : 0);
         float one=1.0f, power=r->visible && !r->deleted ? r->power : 0.0f;
@@ -342,8 +412,18 @@ static void vl_process(void) {
         memcpy(s+VL_S_VOL_SIZE,&one,4);
         memcpy(s+VL_S_OUTER,&one,4);
         s[VL_S_RTYPE]=w.vl_bad_rtype ? 1 : r->type==1 ? 2 : r->type==2 ? 4 : 1;
+        Vec rel={r->pos.x-origin.x,r->pos.y-origin.y,r->pos.z-origin.z,0};
+        memcpy(s+VL_S_REL,&rel,12);
         r->d0=r->d1=0;
         w.vl_rebuilds++;
+    }
+    if (live && refresh) {
+        uint8_t again[16];
+        tq_encode(vl_cpos(),again);
+        assert(same_vec(tq_decode(again),vl_cpos()));   // the re-encode keeps the position
+        memcpy(w.vl_cenc,again,16);
+        w.vl_creg=vl_cpos();
+        w.vl_refreshes++;
     }
 }
 // The exposure band the payload is in (ufo_core.c bands): that of the hour the clock last
@@ -388,11 +468,24 @@ static void vl_poke(uint64_t addr, const void *p, uint32_t size) {
     w.vl_pokes++;
 }
 // The rows of ours shown and volumetric (S flags 1000h) as the volley strikes.
+// Drawn (iteration 11): a live carrier within VL_FAKE_DRAW of the player, the S within it of its
+// carrier and at its row's position from there.
 static void vl_strike_sample(void) {
-    int n=0;
-    for (unsigned i=0;i<w.vl_len;i++)
-        n+=!w.vl[i].foreign && !w.vl[i].deleted && w.vl[i].visible && (get32(w.vl_s[i],VL_S_FLAGS)&VL_FLAG_VOLUME);
+    int n=0, drawn=0;
+    Vec c=vl_cpos();
+    bool near=vl_clive() && dist2(c,w.e[ME].pos)<VL_FAKE_DRAW*VL_FAKE_DRAW;
+    for (unsigned i=0;i<w.vl_len;i++) {
+        const struct VlRow *r=&w.vl[i];
+        if (r->foreign || r->deleted || !r->visible || !(get32(w.vl_s[i],VL_S_FLAGS)&VL_FLAG_VOLUME)) continue;
+        n++;
+        Vec rel;
+        memcpy(&rel,w.vl_s[i]+VL_S_REL,12);
+        rel.pad=0;
+        drawn+=near && dist2(rel,(Vec){0})<VL_FAKE_DRAW*VL_FAKE_DRAW &&
+               dist2((Vec){c.x+rel.x,c.y+rel.y,c.z+rel.z,0},r->pos)<1e-4f;
+    }
     w.vl_svol=n;
+    w.vl_drawn=drawn;
 }
 // Every index a light native gets must be a row of ours in the manager of the volley: the game
 // never bounds-checks it.
@@ -415,6 +508,27 @@ static int read_game(uint64_t addr, void *p, uint32_t size) {
         memcpy(b+UFO_VL_FLUSH_SITE,ufo_vl_flush_site,7);
         if (w.flush_corrupt==1) b[9]^=1;
         if (w.flush_corrupt==2) b[UFO_VL_FLUSH_SITE+3]^=1;
+        return PHONE_GAME_OK;
+    }
+    // Iteration 11: the task's carrier and refresh blocks, the encoding's constants (rodata);
+    // move_corrupt 1/2 a block's last byte, 3 the scale, 4 the encode's 32.0.
+    if (addr==UFO_VL_FLUSH+UFO_VL_CARRIER_AT || addr==UFO_VL_FLUSH+UFO_VL_REFRESH_AT) {
+        bool a=addr==UFO_VL_FLUSH+UFO_VL_CARRIER_AT;
+        assert(size==(a ? UFO_VL_CARRIER_LEN : UFO_VL_REFRESH_LEN) && !w.flush_corrupt);
+        memcpy(p,a ? ufo_vl_task_carrier : ufo_vl_task_refresh,size);
+        if (w.move_corrupt==(a ? 1 : 2)) ((uint8_t *)p)[size-1]^=1;
+        return PHONE_GAME_OK;
+    }
+    if (addr==UFO_VL_QMASK || addr==UFO_VL_QSCALE) {
+        assert(size==16);
+        memcpy(p,addr==UFO_VL_QMASK ? ufo_vl_qmask : ufo_vl_qscale,16);
+        if (w.move_corrupt==3 && addr==UFO_VL_QSCALE) ((uint8_t *)p)[3]^=1;
+        return PHONE_GAME_OK;
+    }
+    if (addr==UFO_VL_Q32 || addr==UFO_VL_Q1) {
+        float f=addr==UFO_VL_Q1 ? 1.0f : w.move_corrupt==4 ? 16.0f : 32.0f;
+        assert(size==4);
+        memcpy(p,&f,4);
         return PHONE_GAME_OK;
     }
     if (id>=0) {
@@ -801,6 +915,50 @@ static int native(uint64_t fn, const uint64_t *a, int count, uint64_t *ret, unsi
             ret[1]=VL_FLUSH_PHOTO;
             if (w.vl_state==2) return PHONE_NATIVE_OK;
             vl_process();
+            assert(vl_registered());
+            w.flushes++;
+            w.vl_plain++;
+            ret[0]=1;
+            ret[1]=VL_FLUSH_RAN;
+            return PHONE_NATIVE_OK;
+        }
+        if (op==UFO_OP_VL_MOVE) {
+            // ufo_vmthunk.S .op_vl_move: every check of the op, nothing written on a refusal; else the
+            // 16 bytes to the carrier's +70 and the engine task in the same call.
+            assert(count==8 && a[1]==UFO_VL_FLUSH && a[2]==UFO_VL_MGR && a[3]==UFO_VL_POOL &&
+                   !w.flush_corrupt && !w.move_corrupt);
+            w.vl_move_calls++;
+            if (w.vl_inject==1) w.vl[w.vl_len++]=(struct VlRow){.foreign=true,.type=1,.visible=1,.d0=1};
+            if (w.vl_inject==2) w.vl_carrier+=1u<<17;   // freed and taken again: the next generation
+            if (w.vl_inject==3) w.vl_state=2;
+            if (w.vl_inject==4) for (unsigned i=0;i<w.vl_len;i++) w.vl[i].d0=w.vl[i].d1=0;
+            uint8_t before[16];
+            memcpy(before,w.vl_cenc,16);
+            ret[0]=0;
+            ret[1]=VL_FLUSH_NO_MANAGER;
+            if (!w.vl_h || w.vl_unreadable) return PHONE_NATIVE_OK;
+            ret[1]=VL_FLUSH_PHOTO;
+            if (w.vl_state==2) return PHONE_NATIVE_OK;
+            ret[1]=VL_MOVE_CARRIER;
+            if ((uint32_t)a[4]!=w.vl_carrier || !vl_clive()) return PHONE_NATIVE_OK;
+            int live=0, pos=0, still=0;
+            for (unsigned i=0;i<w.vl_len;i++) {
+                const struct VlRow *r=&w.vl[i];
+                if (r->deleted) continue;
+                live++;
+                if (r->d0==1) pos++;
+                else if (!r->d1) still++;
+            }
+            ret[1]=VL_MOVE_ROWS;
+            if (w.vl_deferred || w.vl_len>64 || (uint64_t)live!=a[5]) return PHONE_NATIVE_OK;
+            ret[1]=VL_MOVE_CLEAN;
+            if (still || !pos) return PHONE_NATIVE_OK;
+            assert(!memcmp(before,w.vl_cenc,16));
+            memcpy(w.vl_cenc,a+6,16);
+            memcpy(w.vl_written,a+6,16);
+            w.vl_moves++;
+            vl_process();
+            assert(vl_registered() && same_vec(w.vl_origin,vl_cpos()));
             w.flushes++;
             ret[0]=1;
             ret[1]=VL_FLUSH_RAN;
@@ -1118,15 +1276,15 @@ static int native(uint64_t fn, const uint64_t *a, int count, uint64_t *ret, unsi
         break;
     case U_EXPLODE:
         assert(w.shots<48 && x>=CAR && x<PED && a[1]==guid((int)x).hi && a[2]==1 && !a[3] && !a[4] && !a[5]);
-        // The beams have been on for the whole 0.45 s charge (the charge sound, when it plays,
-        // starts at the lock).
-        assert(!w.lock_ms || atomic_load(&millis)>=w.lock_ms+400);
-        // Scene 16's vehicle: the story laser through its vehicle beam section (or 2.5 s after
-        // b_fire without one). Managed-light beams, when out, have been on for the whole charge.
+        // The beams have been on for the whole charge (0.15 s beamed, 0.35 s lift).
+        assert(!w.lock_ms || atomic_load(&millis)>=w.lock_ms+150);
+        // Scene 16's vehicle: with managed beams, strikes S16_BEAM_HOLD (0.20 s) after the
+        // vehicle section begins (+600 ms); without a manager, holds through the full section
+        // (+1400 ms); without a vehicle section, falls back at +750 ms then charges +150 ms.
         if ((int)x==w.s16_car && w.s16_fired)
-            assert(w.s16_no_section ? atomic_load(&millis)>=w.s16_fire_ms+2500 :
-                   w.s16_vseen && atomic_load(&millis)>=w.s16_fire_ms+1400);
-        if (w.vl_shown) assert(atomic_load(&millis)>=w.vl_ms+450);
+            assert(w.s16_no_section ? atomic_load(&millis)>=w.s16_fire_ms+750 :
+                   w.s16_vseen && atomic_load(&millis)>=w.s16_fire_ms+(w.vl_shown ? 800 : 1400));
+        if (w.vl_shown) assert(atomic_load(&millis)>=w.vl_ms+150);
         vl_strike_sample();
         w.shot_batch[w.shots]=w.batches;
         w.shot_scans[w.shots]=w.calls[U_NEAR];
@@ -1139,8 +1297,8 @@ static int native(uint64_t fn, const uint64_t *a, int count, uint64_t *ret, unsi
     case U_DAMAGE:
         // Lethal (1000), no splash: APPLY_DAMAGE_TO_PED on the ped alone.
         assert(w.ped_shots<48 && x>=PED && a[1]==guid((int)x).hi && a[2]==1000 && a[3]==1 && !a[4] && !a[5] && a[6]==1 && !a[7]);
-        assert(!w.lock_ms || atomic_load(&millis)>=w.lock_ms+400);
-        if (w.vl_shown) assert(atomic_load(&millis)>=w.vl_ms+450);
+        assert(!w.lock_ms || atomic_load(&millis)>=w.lock_ms+150);
+        if (w.vl_shown) assert(atomic_load(&millis)>=w.vl_ms+150);
         vl_strike_sample();
         w.e[x].dead=true;
         w.ped_batch[w.ped_shots]=w.batches;
@@ -1265,7 +1423,7 @@ static int native(uint64_t fn, const uint64_t *a, int count, uint64_t *ret, unsi
             Vec z={sinf(r.x)*sinf(r.z),-sinf(r.x)*cosf(r.z),cosf(r.x),0}, o=vadd(p,z,-0.15f);
             Vec l={o.x-hull.x,o.y-hull.y,o.z-hull.z,0};
             belly.z-=2.0f;
-            assert(!r.y && scale==0.6f && now>=w.portal_ms+330 && (lamp(l) || (w.no_lamps && dist2(o,belly)<1e-4f)));
+            assert(!r.y && scale==0.6f && now>=w.portal_ms+70 && (lamp(l) || (w.no_lamps && dist2(o,belly)<1e-4f)));
             bool spots=false, on=false;
             for (unsigned j=0;j<w.vl_len;j++) {
                 const struct VlRow *q=&w.vl[j];
@@ -1336,6 +1494,13 @@ static int native(uint64_t fn, const uint64_t *a, int count, uint64_t *ret, unsi
             i=w.vl_len++;
             w.vl[i]=(struct VlRow){.d1=1};
             memset(w.vl_s[i],0,VL_S_BYTES);
+            // G053A24B0 on an appended row: a dead carrier is made again at the focus entity (the
+            // player), its slot's next generation.
+            if (!vl_clive()) {
+                w.vl_carrier=(w.vl_carrier&0x1ffff)|((((w.vl_carrier>>17)+1)&0x3ff)<<17);
+                w.vl_cdead=false;
+                vl_carrier_at(w.e[ME].pos);
+            }
         }
         w.vl_creates++;
         *ret=i;
@@ -1390,6 +1555,11 @@ static int native(uint64_t fn, const uint64_t *a, int count, uint64_t *ret, unsi
     case U_VL_SHOW: {
         struct VlRow *r=vl_ours(x);
         assert(a[1]<=1);
+        if (a[1] && w.vl_after>0) {   // brought by the first SHOW 1 of a volley (before its lock)
+            if (w.vl_after==1) w.vl_state=2;
+            if (w.vl_after==2) w.vl[w.vl_len++]=(struct VlRow){.foreign=true,.type=2,.visible=1,.d1=1};
+            w.vl_after=-w.vl_after;
+        }
         if (a[1]) {
             vl_shown_check(r,(unsigned)x);
             if (!r->visible && !w.vl_shown++) { w.hold_pos=w.e[UFO].pos; w.hold_rot=w.ship_rot; }
@@ -1471,6 +1641,9 @@ static void setup(void) {
     // Free roam's light manager: no row in use, room for 4 before the array moves, 3 presets (the
     // second volumetric by itself).
     w.vl_h=VLH; w.vl_cap=4; w.vl_npresets=3; w.vl_preset_flags[1]=VL_FLAG_VOLUME;
+    // Its carrier, made where the session's first light was (here, by the player).
+    w.vl_carrier=0x5a1d;
+    vl_carrier_at((Vec){0,0,0,0});
     w.status=2; w.task_state=5; w.scene7_length=2000;
     w.e[ME].pos.z=1;
     w.e[OTHER].pos.z=1;
@@ -1534,7 +1707,7 @@ static int vl_ghosts(void) {
 }
 static bool clean(void) {
     return !floating() && !u.floating_n && !vl_live() && !w.vl_shown && !u.vl_n && !loops_live() &&
-           u.fx_loop[0]<=0 && u.fx_loop[1]<=0 && !vl_ghosts();
+           u.fx_loop[0]<=0 && u.fx_loop[1]<=0 && !vl_ghosts() && vl_registered();
 }
 // No sound of ours playing or held, and the bank back.
 static bool quiet(void) {
@@ -1740,11 +1913,11 @@ static void sortie(void) {
     assert(u.volley_n==4 && u.volley[0].id.lo==CAR+2 && u.volley[3].id.lo==CAR);
     // Locked: one volumetric spot per target from its own lamp, the primary's core, the vortex;
     // the lamps and the belly read with the hull's last move (memo passes move it too).
-    step(0,200); assert(!w.shots && w.vl_shown==5 && w.vl_spot_max==4 && w.vl_cap_max==1 && w.portals==1);
+    step(0,100); assert(!w.shots && w.vl_shown==5 && w.vl_spot_max==4 && w.vl_cap_max==1 && w.portals==1);
     assert(w.lamp_reads>=8 && !(w.lamp_reads%8) && w.belly_reads==w.lamp_reads/8);
     for (int i=0;i<10 && !w.shots;i++) step(0,100);
-    // The strike 0.45 s after the lock (one 0.1 s tick of slack).
-    assert(w.shot_ms[0]>=w.vl_ms+450 && w.shot_ms[0]<=w.vl_ms+550);
+    // The strike 0.15 s after the lock (one 0.1 s tick of slack).
+    assert(w.shot_ms[0]>=w.vl_ms+150 && w.shot_ms[0]<=w.vl_ms+250);
     assert(w.shots==4 && w.strikes[0].lo==CAR+2 && w.strikes[1].lo==CAR+1 &&
            w.strikes[2].lo==CAR+3 && w.strikes[3].lo==CAR);
     assert(w.shot_batch[0]==w.shot_batch[3]);              // the whole volley in one OP_BATCH
@@ -1756,7 +1929,7 @@ static void sortie(void) {
     assert(w.calls[U_SOUND]==sounds && w.calls[U_SOUND_FREE]==sounds && w.calls[U_BANK_FREE]==1);
     assert(w.calls[U_DELETE]==1 && w.calls[U_RELEASE]==1 && u.view.progress==100);
     step(CMD_CALL,14999); assert(w.calls[U_REQUEST]==1 && u.phase==COOLDOWN);
-    step(0,1); assert(u.phase==IDLE && u.view.can_call);
+    step(0,2); assert(u.phase==IDLE && u.view.can_call);
     // A drill strikes nothing and records nothing (struck): the same five are drilled every wave.
     setup(); prefs.live=0; w.fallback=true; w.no_audio=true;
     for (int i=0;i<5;i++) add_car(i,20+i,ME);
@@ -1777,7 +1950,7 @@ static void sortie(void) {
     while (u.phase==SEEK && ufo_now()-t0<40) step(0,100);
     // Checked after each rescan (SEEK_RESCAN 0.6 s apart): leaves 17-17.7 s after arrival.
     assert(u.phase!=SEEK && ufo_now()-t0>=16.9 && ufo_now()-t0<=17.8 && !w.shots);
-    puts("PASS ranked volley in one batch, 0.45 s charge, settings snapshot, dry run, beams, cleanup, cooldown, escort"); groups++;
+    puts("PASS ranked volley in one batch, 0.25 s charge, settings snapshot, dry run, beams, cleanup, cooldown, escort"); groups++;
 }
 
 static void volleys(void) {
@@ -1801,9 +1974,9 @@ static void volleys(void) {
     assert(w.shots==25 && u.hits==25 && u.volleys==2 && clean());
     assert(w.shot_batch[0]==w.shot_batch[15] && w.shot_batch[16]==w.shot_batch[24] && w.shot_batch[16]!=w.shot_batch[15]);
     assert(w.shot_scans[16]>w.shot_scans[15] && w.shot_scans[15]==w.shot_scans[0]);
-    assert(w.shot_ms[16]-w.shot_ms[15]>=800 && w.shot_ms[16]-w.shot_ms[15]<=1650);
+    assert(w.shot_ms[16]-w.shot_ms[15]>=300 && w.shot_ms[16]-w.shot_ms[15]<=1300);
     for (int i=0;i<25;i++) for (int j=0;j<i;j++) assert(!same(w.strikes[i],w.strikes[j]));
-    puts("PASS volleys of 16 in one batch each, 0.45 s charge, 0.35 s gap, refill scan"); groups++;
+    puts("PASS volleys of 16 in one batch each, 0.25 s charge, 0.20 s gap, refill scan"); groups++;
 }
 
 static void recheck(void) {
@@ -2052,22 +2225,25 @@ static void onfoot(void) {
     add_ped(11,22,0,1);               // pursuing on-foot cop (rank 1: APPLY_DAMAGE_TO_PED)
     add_ped(12,3.5f,ME,0);            // too close (< 4m): excluded
     add_ped(13,20,0,0);               // peaceful civilian: excluded
-    add_ped(14,25,ME,0); w.e[PED+14].mission=true;  // mission ped: excluded
+    add_ped(14,25,ME,0); w.e[PED+14].mission=true;  // active fighting mission ped (Stash House/ambush): targeted
+    add_ped(17,26,0,1); w.e[PED+17].mission=true;   // non-fighting mission cop: still excluded
+    add_ped(18,27,0,0); w.e[PED+18].mission=true;   // neutral mission NPC: still excluded
     add_ped(15,28,ME,0); w.e[PED+15].ride=CAR+5;    // ped inside vehicle: excluded from ped path
     add_ped(16,90,ME,0);              // outside 80m: excluded
     w.near_peds[w.ped_count++]=guid(ME);
     w.near_peds[w.ped_count++]=guid(OTHER);
 
     step(CMD_SCAN,0);
-    assert(u.threats==3);
+    assert(u.threats==4);
     step(CMD_CALL,0); reach(COOLDOWN);
-    // All three in one volley: the car and both peds in the same batch. Peds get the story's
-    // disintegration, no explosion event (blasts are on vehicles only).
-    assert(w.shots==1 && w.ped_shots==2 && u.hits==3 && u.volleys==1 && w.blasts==1 && clean());
-    assert(w.fx_starts==3+2);   // a breach flash per target, a disintegration per ped
-    assert(w.shot_batch[0]==w.ped_batch[0] && w.ped_batch[0]==w.ped_batch[1]);
-    assert(w.strikes[0].lo==CAR && w.ped_strikes[0].lo==PED+10 && w.ped_strikes[1].lo==PED+11);
-    assert(w.e[PED+10].dead && w.e[PED+11].dead && !w.e[PED+12].dead && !w.e[PED+13].dead && !w.e[PED+14].dead);
+    // All four in one volley: the car and three peds (including active fighting mission ped).
+    // Peds get the story's disintegration, no explosion event (blasts are on vehicles only).
+    assert(w.shots==1 && w.ped_shots==3 && u.hits==4 && u.volleys==1 && w.blasts==1 && clean());
+    assert(w.fx_starts==4+3);   // impact flash per target + disintegration per ped
+    assert(w.shot_batch[0]==w.ped_batch[0] && w.ped_batch[0]==w.ped_batch[1] && w.ped_batch[1]==w.ped_batch[2]);
+    assert(w.strikes[0].lo==CAR && w.ped_strikes[0].lo==PED+10 && w.ped_strikes[1].lo==PED+14 && w.ped_strikes[2].lo==PED+11);
+    assert(w.e[PED+10].dead && w.e[PED+11].dead && w.e[PED+14].dead &&
+           !w.e[PED+12].dead && !w.e[PED+13].dead && !w.e[PED+17].dead && !w.e[PED+18].dead);
 
     // Dry-run mode: no APPLY_DAMAGE_TO_PED
     setup(); prefs.live=0;
@@ -2348,7 +2524,7 @@ static void no_scene16(void) {
     step(0,200); assert(!w.shots);
     reach(COOLDOWN);
     assert(w.shots==2 && w.shot_batch[0]==w.shot_batch[1] && !w.calls[U_SCENE] && !w.calls[U_BOOL] && !w.calls[U_SECTION]);
-    puts("PASS no Scene 16: two targets in one volley after a 0.45 s charge");
+    puts("PASS no Scene 16: two targets in one volley after a 0.25 s charge");
 }
 
 static void wait_active(const struct desktop_screen *screen, int want) {
@@ -2693,7 +2869,8 @@ static void vlights(void) {
     capture(one_sortie);
     assert(logged("UFO: vlight mgr=0x22000000 state=0 presets=3 active=0 carrier=0x5a1d rows=0/4 deferred=0 flush=on\n"));
     assert(logged("UFO: vlight presets=3 read=3 volumetric=1 first=1 flags0=0x0"));
-    assert(logged("UFO: vlight lock count=2 spots=1 caps=1 dirty_ok=2 s_vol=2 mode=bolt tries=1 ms=0 flush=1 hour=12 band=day\n"));
+    assert(logged("UFO: vlight lock count=2 spots=1 caps=1 dirty_ok=2 s_vol=2 mode=bolt tries=1 ms=0 flush=1 hour=12 band=day "
+                  "carrier_d=1 moved=0\n"));
     assert(logged("UFO: vlight idx=0 dirty=0/0 s=0x22400000 rtype=2 flags=0x2004000->0x2005000 vol=24000 dist="));
     assert(logged("UFO: vlight release n=2 left=0 flush=1\n") && logged("beams=1 lamps=ff vlights=2 vortex=1 style=bolt"));
     assert(logged("style=bolt lift_m=0.0 beams=1 vol=2 ms="));
@@ -2715,7 +2892,7 @@ static void exposure(void) {
         char line[160];
         snprintf(line,sizeof line,"UFO: hull glow hour=%d band=%s cruise=%.0f charge=%.0f\n",hours[i],names[i],b.cruise,b.charge);
         assert(logged(line) && !strstr(strstr(logtext,line)+strlen(line),"hull glow"));   // once a sortie
-        snprintf(line,sizeof line," flush=1 hour=%d band=%s\n",hours[i],names[i]);
+        snprintf(line,sizeof line," flush=1 hour=%d band=%s carrier_d=1 moved=0\n",hours[i],names[i]);
         assert(logged(line) && w.clock_reads>1 && w.shots==1 && w.vl_pokes==10 && clean());
     }
     // The clock's handler or its hash changed: never read, the day band (hour 12), clock=off.
@@ -2724,18 +2901,18 @@ static void exposure(void) {
         if (i) w.site_corrupt=U_CLOCK; else w.corrupt=U_CLOCK;
         capture(one_sortie);
         assert(logged("UFO: hull glow hour=12 band=day cruise=4500000 charge=10000000 clock=off\n") && !w.clock_reads);
-        assert(logged(" flush=1 hour=12 band=day\n") && w.shots==1 && w.vl_pokes==10 && clean());
+        assert(logged(" flush=1 hour=12 band=day carrier_d=1 moved=0\n") && w.shots==1 && w.vl_pokes==10 && clean());
     }
     // An hour outside 0..23: 12.
     setup(); prefs.effect=1; w.hour=31; add_car(0,30,ME);
     capture(one_sortie);
-    assert(logged("UFO: hull glow hour=12 band=day") && logged(" hour=12 band=day\n") && clean());
+    assert(logged("UFO: hull glow hour=12 band=day") && logged(" hour=12 band=day carrier_d=1 moved=0\n") && clean());
     // The hour moves on during the sortie: night at the spawn, day by the lock (the clock is read
     // with every hull glow; each glow takes the band of the last reading).
     setup(); prefs.effect=1; w.hour=22; add_car(0,30,ME); step(CMD_CALL,0); reach(APPROACH);
     w.hour=9;
     capture(sortie_rest);
-    assert(logged(" flush=1 hour=9 band=day\n") && w.shots==1 && clean());
+    assert(logged(" flush=1 hour=9 band=day carrier_d=1 moved=0\n") && w.shots==1 && clean());
     puts("PASS exposure bands: night 21-4 / twilight 5-6, 18-20 / day 7-17 on the hull glow and the beams (power, cone, capsule, volumetric patch), clock off or out of range -> day, the band follows the clock"); groups++;
 }
 
@@ -2902,7 +3079,7 @@ static void ptfx(void) {
     until_locked();
     assert(w.portals==1 && loops_live()==1 && u.fx_loop[0]>0 && !w.evolves && !w.arcs);
     for (int i=0;i<10 && !w.shots;i++) step(0,100);
-    assert(w.evolves==1 && w.arcs==1 && w.evolve_ms>=w.portal_ms+330 && w.evolve_ms<w.portal_ms+450);
+    assert(w.evolves==1 && w.arcs==1 && w.evolve_ms>=w.portal_ms+70 && w.evolve_ms<w.portal_ms+150);
     assert(w.shots==2 && !loops_live() && w.loop_stops==2 && !w.loop_kills && !u.fx_loop[0] && !u.fx_loop[1]);
     assert(w.fx_breach==1 && w.fx_sparks==1);
     reach(COOLDOWN); assert(clean());
@@ -3080,6 +3257,117 @@ static void holds(void) {
     puts("PASS hold: a transient owner timeout survives a re-probe, FB_NC_WHO names the owner, 3 confirmed misses end it"); groups++;
 }
 
+// Iteration 11: the managed lights' carrier H+48 follows the player (ufo_natives.h UFO_VL_POOL).
+static void to_lock(void) { step(CMD_CALL,0); reach(CHARGE); until_locked(); }
+// Every entity (player, partner, targets) carried by (dx, dy): the player drove there.
+static void drive(float dx, float dy) {
+    for (int i=0;i<100;i++) { w.e[i].pos.x+=dx; w.e[i].pos.y+=dy; }
+}
+// Each shown row of ours: its S at the row's position less the carrier's (the S origin), on the
+// beam within max of the carrier.
+static void s_on_beam(float max) {
+    Vec c=vl_cpos();
+    int n=0;
+    for (unsigned i=0;i<w.vl_len;i++) {
+        const struct VlRow *r=&w.vl[i];
+        if (r->foreign || r->deleted || !r->visible) continue;
+        Vec rel;
+        memcpy(&rel,w.vl_s[i]+VL_S_REL,12);
+        rel.pad=0;
+        assert(rel.x==r->pos.x-c.x && rel.y==r->pos.y-c.y && rel.z==r->pos.z-c.z && dist2(rel,(Vec){0})<max*max);
+        n++;
+    }
+    assert(n==2);
+}
+static void carrier(void) {
+    // The carrier still where the session's first light was made while the player drove 2.5 km
+    // away (PID 222 22:48-22:53: downtown, then a stash house). At the lock it goes to the player in the same
+    // call as the engine task, before any S is rebuilt (one task run, no plain flush before it):
+    // stored in the engine's encoding of the player's position (negative, fractional), each S on
+    // its beam around it, the carrier registered where it now is, the beams drawn at the strike.
+    setup(); prefs.effect=1; add_car(0,30,ME); drive(-2412.375f,-655.5f);
+    Vec me=w.e[ME].pos;
+    capture(to_lock);
+    uint8_t want[16];
+    tq_encode(me,want);
+    assert(w.vl_move_calls==1 && w.vl_moves==1 && !w.vl_plain && w.flushes==1 && u.vl_moved==1);
+    assert(same_vec(vl_cpos(),me) && !memcmp(w.vl_written,want,16) && same_vec(w.vl_origin,me) && vl_registered());
+    assert(w.vl_refreshes==1 && w.vl_carrier==0x5a1d);
+    s_on_beam(100);
+    assert(logged("UFO: vlight carrier move carrier=0x5a1d from=0,0,0 d=2500 rows=2 status=1\n"));
+    assert(logged(" flush=1 hour=12 band=day carrier_d=0 moved=1\n"));
+    capture(sortie_rest);
+    assert(w.shots==1 && w.vl_svol==2 && w.vl_drawn==2 && w.vl_releases==2 && w.vl_moves==1 && clean());
+    assert(logged("UFO: vlight release n=2 left=0 flush=1\n") && same_vec(vl_cpos(),me));
+    // Without the move (its blocks changed: the move off) the same drive leaves every S 2.5 km
+    // from its carrier and nothing is drawn: the PID 222 stash house.
+    setup(); prefs.effect=1; w.move_corrupt=2; add_car(0,30,ME); drive(-2412.375f,-655.5f);
+    capture(one_sortie);
+    assert(logged("UFO: managed-light carrier blocks at 06b85190 changed, carrier move off"));
+    assert(logged(" flush=1 hour=12 band=day carrier_d=-1 moved=0\n") && !w.vl_move_calls && w.vl_plain==2);
+    assert(w.shots==1 && w.vl_svol==2 && !w.vl_drawn && same_vec(vl_cpos(),(Vec){0,0,0,0}) && clean());
+    // Each of the move's checks at verification: the other block, the scale, the encode's 32.0.
+    for (int k=1;k<=4;k++) {
+        if (k==2) continue;
+        setup(); prefs.effect=1; w.move_corrupt=k; add_car(0,30,ME); drive(2500,0);
+        capture(one_sortie);
+        assert(logged("carrier move off") && !w.vl_move_calls && !w.vl_drawn && w.shots==1 && clean());
+    }
+    // Near (40 m, and 61 m just past VL_MOVE_DIST): kept within 60 m, moved past it.
+    setup(); prefs.effect=1; add_car(0,30,ME); vl_carrier_at((Vec){40,0,1,0});
+    capture(one_sortie);
+    assert(!w.vl_move_calls && w.vl_plain==2 && same_vec(vl_cpos(),(Vec){40,0,1,0}) && w.vl_drawn==2 && clean());
+    assert(logged(" band=day carrier_d=40 moved=0\n") && !logged("vlight carrier move") && !logged("vlight carrier kept"));
+    setup(); prefs.effect=1; add_car(0,30,ME); vl_carrier_at((Vec){0,61,1,0});
+    capture(one_sortie);
+    assert(w.vl_moves==1 && w.vl_plain==1 && same_vec(vl_cpos(),w.e[ME].pos) && w.vl_drawn==2 && clean());
+    assert(logged("carrier move carrier=0x5a1d from=0,61,1 d=61 rows=2 status=1") && logged(" carrier_d=0 moved=1\n"));
+    // A dead carrier (its slot freed): the first create makes it again at the player (G053A24B0),
+    // the next generation; nothing to move.
+    setup(); prefs.effect=1; add_car(0,30,ME); vl_carrier_at((Vec){2500,0,1,0}); w.vl_cdead=true;
+    capture(one_sortie);
+    assert(w.vl_carrier==0x25a1d && !w.vl_move_calls && same_vec(vl_cpos(),w.e[ME].pos) && w.vl_drawn==2 && clean());
+    assert(logged(" carrier_d=0 moved=0\n"));
+    // Photo mode: at the volley's start nothing is created (vl_guard); entered between the creates
+    // and the lock, nothing moves (the plain task is refused as before); entered as the op runs,
+    // the op refuses it (nothing written, no second try).
+    setup(); prefs.effect=1; w.vl_state=2; add_car(0,30,ME); vl_carrier_at((Vec){2500,0,1,0});
+    capture(one_sortie);
+    assert(logged("skip reason=photo_mode") && !w.vl_creates && !w.vl_move_calls && same_vec(vl_cpos(),(Vec){2500,0,1,0}));
+    setup(); prefs.effect=1; w.vl_after=1; add_car(0,30,ME); vl_carrier_at((Vec){2500,0,1,0});
+    capture(one_sortie);
+    assert(w.vl_after==-1 && !w.vl_move_calls && !w.vl_moves && same_vec(vl_cpos(),(Vec){2500,0,1,0}) && vl_registered());
+    assert(logged(" moved=0") && w.shots==1 && !vl_live());
+    setup(); prefs.effect=1; w.vl_inject=3; add_car(0,30,ME); vl_carrier_at((Vec){2500,0,1,0});
+    capture(one_sortie);
+    assert(w.vl_move_calls==1 && !w.vl_moves && !w.vl_plain && same_vec(vl_cpos(),(Vec){2500,0,1,0}) && vl_registered());
+    assert(logged("carrier move carrier=0x5a1d from=2500,0,1 d=2500 rows=2 status=514\n") && w.shots==1 && !vl_live());
+    // Lights not ours: a row in use at the start (nothing created); one made between the creates and
+    // the lock (kept, the beams flushed where the carrier is, the row never touched); one appearing
+    // as the op runs (0x205, nothing written); a deferred entry (H+3C); the carrier replaced as the op
+    // runs (0x203); our rows already clean there (0x206, no re-registration would follow).
+    setup(); prefs.effect=1; add_car(0,30,ME); vl_carrier_at((Vec){2500,0,1,0});
+    w.vl_len=1; w.vl[0]=(struct VlRow){.foreign=true,.type=1,.visible=1,.preset=2};
+    capture(one_sortie);
+    assert(logged("skip reason=in_use") && !w.vl_creates && !w.vl_move_calls && same_vec(vl_cpos(),(Vec){2500,0,1,0}));
+    static const struct { int after, inject; uint32_t deferred; const char *why; } kept[]={
+        {2,0,0,"reason=foreign"},{0,1,0,"reason=rows"},{0,0,1,"reason=deferred"},{0,2,0,"reason=carrier"},
+        {0,4,0,"reason=clean"},
+    };
+    for (int k=0;k<5;k++) {
+        setup(); prefs.effect=1; add_car(0,30,ME); vl_carrier_at((Vec){2500,0,1,0});
+        w.vl_after=kept[k].after; w.vl_inject=kept[k].inject; w.vl_deferred=kept[k].deferred;
+        capture(one_sortie);
+        char line[96];
+        snprintf(line,sizeof line,"UFO: vlight carrier kept %s carrier=0x5a1d d=2500\n",kept[k].why);
+        assert(logged(line) && !w.vl_moves && same_vec(vl_cpos(),(Vec){2500,0,1,0}) && vl_registered());
+        assert(w.vl_move_calls==(kept[k].inject ? 1 : 0) && w.vl_plain==2 && w.shots==1 && !vl_live() && !w.vl_drawn);
+        assert(logged(" carrier_d=2500 moved=0\n"));
+        if (kept[k].after==2 || kept[k].inject==1) assert(logged("(rows of others remain)") && vl_active()==1);
+    }
+    puts("PASS carrier: 2.5 km from its carrier the lock moves it to the player in the task's call (engine encoding, S on the beams, re-registered, drawn); move off leaves the beams undrawn; kept within 60 m; a dead carrier made again at the player; never in photo mode (start, before the lock, in the op), never with lights not ours (in use, made before the lock, in the op), a deferred entry, a replaced carrier or clean rows"); groups++;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     main_thread=pthread_self();
@@ -3093,9 +3381,9 @@ int main(int argc, char **argv) {
     stale_guards(); owners(); pending_abort(); traffic(); scenes(); onfoot(); autocall(); phone();
     clear_mode(); orphans(); alien(); paused(); effects(); helis(); holds(); pages(); clipping();
     beam_math(); vlights(); ptfx(); ui();
-    exposure(); bolt_guard(); sound_reaper(); weather();
-    assert(groups==33);
-    printf("UFO desktop tests: %d/%d groups passed\n",groups,33);
+    exposure(); bolt_guard(); sound_reaper(); weather(); carrier();
+    assert(groups==34);
+    printf("UFO desktop tests: %d/%d groups passed\n",groups,34);
     return 0;
 }
 

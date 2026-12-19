@@ -46,7 +46,7 @@ done
 from pathlib import Path
 import json, re
 m = json.loads(Path('build/app.json').read_bytes())
-for key, value in dict(name='UFO 空援', slug='ufoairsupport', version='1.0.0', sdk='0.3.3',
+for key, value in dict(name='UFO 空援', slug='ufoairsupport', version='1.0.1', sdk='0.3.3',
                        game='01.002.001', author='bemfavivaEC807E52').items():
     if m.get(key) != value:
         raise SystemExit(f'app.json {key} {m.get(key)!r} differs from {value!r}')

@@ -70,6 +70,17 @@
  *       Here first: mgr_va 8-aligned user, H 8-aligned user, H+0 != 2 (photo mode runs its own
  *       task: never alongside it). ret[0] = its al, ret[1] = 1 once it ran; 0x200 no manager,
  *       0x202 photo mode.
+ *
+ *  10 = OP_VL_MOVE(task_va, mgr_va, pool_va, handle, live, at_lo, at_hi)
+ *       The carrier H+48 moved, then G06785190, in this one call (ufo_natives.h UFO_VL_POOL).
+ *       The OP_VL_FLUSH checks (0x200, 0x202), then: H+48 == handle, live in the pool [pool_va]
+ *       exactly as the task looks it up (every mask bit set in flags[idx], flags & 7FE0000 ==
+ *       handle & FFFE0000, base != 0), else 0x203; no deferred entry (H+3C == 0), rows <= 64,
+ *       exactly live rows not deleted, else 0x205; each of them dirty (+80 == 1 or
+ *       +81 != 0: the task rebuilds its S around the new origin) and at least one with +80 == 1 (the
+ *       task then re-encodes +70 and runs the carrier's world update), else 0x206. Only then the
+ *       16 bytes at_lo:at_hi go to entity+70 in one store (the task's own vmovups) and the task
+ *       runs. ret[0] = its al, ret[1] = 1; nothing is written on any refusal.
  */
 .intel_syntax noprefix
 .text
@@ -125,7 +136,9 @@ ufo_vmthunk_entry:
     cmp rcx, 8
     je .op_chase
     cmp rcx, 9
-    je .op_vl_flush
+    je .op_vl
+    cmp rcx, 10
+    je .op_vl
     jmp .done
 
 /* ---------------- OP 1: OP_NEARBY ---------------- */
@@ -633,37 +646,131 @@ ufo_vmthunk_entry:
     mov [r13 + 0], r9
     jmp .done
 
-/* ---------------- OP 9: OP_VL_FLUSH ---------------- */
-.op_vl_flush:
+/* ---------------- OP 9 / OP 10: OP_VL_FLUSH / OP_VL_MOVE ---------------- */
+/* One path: the manager checks of both, then OP 10's carrier and rows checks and its store, then
+ * the task. r11d holds the status a refusal reports (0x200, 0x202, 0x203, 0x205, 0x206); a refusal
+ * leaves through .vl_out or .vl_end (the same two stores, placed for short jumps). */
+.vl_out:
+    mov [r13 + 8], r11
+    jmp .done
+.op_vl:
+    and qword ptr [r13 + 0], 0
+    mov r11d, 0x200
+    mov r10d, eax                   /* argc */
     cmp eax, 3
-    jl .done
-    mov qword ptr [r13 + 0], 0
-    mov qword ptr [r13 + 8], 0x200
+    jl .vl_out
     mov r15, [r12 + 8]              /* G06785190 */
     mov rsi, [r12 + 16]             /* the manager pointer's address */
-    mov rdx, 0x400000
+    mov edx, 0x400000
     cmp r15, rdx
-    jb .done
+    jb .vl_out
     cmp rsi, rdx
-    jb .done
+    jb .vl_out
     test sil, 7
-    jnz .done
-    mov rax, [rsi]                  /* H */
-    cmp rax, rdx
-    jb .done
-    test al, 7
-    jnz .done
-    mov rcx, rax
-    shr rcx, 47
-    jnz .done
-    mov qword ptr [r13 + 8], 0x202
-    cmp dword ptr [rax], 2          /* photo mode */
-    je .done
+    jnz .vl_out
+    mov r14, [rsi]                  /* H */
+    cmp r14, rdx
+    jb .vl_out
+    test r14b, 7
+    jnz .vl_out
+    mov rax, r14
+    shr rax, 47
+    jnz .vl_out
+    add r11d, 2                     /* 0x202: photo mode runs its own task, never alongside it */
+    cmp dword ptr [r14], 2
+    je .vl_out
+    cmp ecx, 9
+    je .vl_call
+    /* OP 10, the carrier: the handle read, live in its pool as G06785190 067851B5..067851FE
+     * looks it up (every mask bit set in its flags, the generation), base != 0 */
+    inc r11d                        /* 0x203 */
+    cmp r10d, 8
+    jl .vl_out
+    mov ecx, [r14 + 0x48]
+    cmp rcx, [r12 + 32]
+    jne .vl_mid
+    mov r8d, ecx
+    and r8d, 0x1ffff                /* index */
+    cmp r8d, 0x1ffff
+    je .vl_mid
+    mov rsi, [r12 + 24]             /* the pool pointer's address (UFO_VL_POOL) */
+    mov rsi, [rsi]                  /* the pool */
+    cmp rsi, rdx
+    jb .vl_mid
+    mov rdi, [rsi + 0x20]           /* its flags */
+    cmp rdi, rdx
+    jb .vl_mid
+    mov edi, [rdi + r8*4]           /* flags[index] */
+    mov r9d, edi
+    not r9d
+    test r9d, [rsi + 0x28]          /* a mask bit clear: a free slot */
+    jnz .vl_mid
+    and edi, 0x7fe0000
+    and ecx, 0xfffe0000
+    cmp edi, ecx                    /* another generation */
+    jne .vl_mid
+    mov r10, [rsi]                  /* base */
+    cmp r10, rdx
+    jb .vl_mid
+    imul r8d, [rsi + 8]             /* index * stride, 32-bit as the task */
+    add r10, r8                     /* the carrier */
+    jmp 6f
+.vl_mid:
+    mov [r13 + 8], r11
+    jmp .done
+6:
+    /* the rows: no deferred entry, rows <= 64, exactly live not deleted,
+     * each of them dirty, one with +80 == 1 */
+    add r11d, 2                     /* 0x205 */
+    cmp dword ptr [r14 + 0x3c], 0
+    jne .vl_mid
+    mov ecx, [r14 + 0x24]           /* rows allocated (<= the capacity H+20: the task's invariant) */
+    cmp ecx, 64
+    ja .vl_mid
+    mov rsi, [r14 + 0x28]           /* the rows */
+    xor r8d, r8d                    /* not deleted */
+    xor r9d, r9d                    /* of them +80 == 1 */
+    xor edi, edi                    /* of them clean */
+    test ecx, ecx
+    jz 3f
+    cmp rsi, rdx
+    jb .vl_end
+    sub rsi, -0x80                  /* rsi = row + 0x80 (short displacements below) */
+2:
+    cmp byte ptr [rsi - 1], 0       /* +7F deleted */
+    jne 4f
+    inc r8d
+    cmp byte ptr [rsi], 1           /* +80 */
+    jne 5f
+    inc r9d
+    jmp 4f
+5:
+    cmp byte ptr [rsi + 1], 0       /* +81 */
+    jne 4f
+    inc edi
+4:
+    add rsi, 0x90
+    dec ecx
+    jnz 2b
+3:
+    cmp r8, [r12 + 40]
+    jne .vl_end
+    inc r11d                        /* 0x206 */
+    test edi, edi
+    jnz .vl_end
+    test r9d, r9d
+    jz .vl_end
+    /* the new position in the task's own encoding, one 16-byte store (as at 067853AD) */
+    movdqu xmm0, [r12 + 48]
+    movdqu [r10 + 0x70], xmm0
+.vl_call:
     call r15                        /* rsp % 16 == 0; SysV keeps rbx, rbp, r12-r15 */
     movzx eax, al
     mov [r13 + 0], rax
-    mov qword ptr [r13 + 8], 1
-    jmp .done
+    push 1
+    pop r11
+.vl_end:
+    mov [r13 + 8], r11              /* then .done, right below */
 
 .done:
     lea rsp, [rbp - 40]

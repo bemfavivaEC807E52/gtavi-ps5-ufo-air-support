@@ -1,4 +1,4 @@
-# GTA VI PS5 `ufo-airsupport` Explicit Specification (v1.0.0)
+# GTA VI PS5 `ufo-airsupport` Explicit Specification (v1.0.1)
 
 ## 1. Objective & Scope
 Build a native GTA VI in-game **iFruit Phone App** (`UFO 空援`, slug `ufoairsupport`) for **PS5 `PPSA38500 v01.002.001`** built on the open-source **FruitBasket SDK v0.3.3 (GPL-3.0)** (`https://github.com/hadobedo/FruitBasket`).
@@ -27,7 +27,7 @@ Both `layout.py` (owned by `seat-arch`) and `src/app.c` / `src/ufo_core.*` (owne
 ### 3.1 App Identity
 - `name`: `"UFO 空援"` (10 UTF-8 bytes, <= 47 byte limit)
 - `slug`: `"ufoairsupport"` (`[a-z0-9_]`, 13 chars <= 23)
-- `version`: `"1.0.0"`
+- `version`: `"1.0.1"`
 - `game`: `"01.002.001"`
 - `glyph`: `"APP_ICON_AI_ASSISTANT_SMALL"` (fallback while custom `icon.bc7` loads)
 - `icon`: `icon.png` (256x256 custom UFO/orbital lock artwork -> `icon.bc7`)
@@ -111,7 +111,47 @@ Opening the app (`PHONE_EV_SHOWN`) shows page `0` with the call button focused (
 5. **UFO Execution Engine (Route C Hybrid + Procedural Fallback)**:
    - Request model `0x760AD746` (`ufo_ship_mission_proxy`), poll `HAS_MODEL_LOADED` (timeout 5 s), spawn private UFO object via `CREATE_OBJECT_NO_OFFSET` above player `(px, py, pz + 38.0f)`.
    - Attempt Scene 7 (`0xB07131C5`) creation + `Load` + `SetOrigin` (rigid transform Δ mapping `B7 (-2657.3, -4151.2, 2.8)` to player anchor `(px, py, pz)`) + `SetEntity("ufo" 0x18EAD869, ufo_obj)` + `SetString(s_trigger 0x4BAE1903, action 0xFA84C3FC)` + `Start`. Verify UFO world coordinates actually moved near player (not stuck near base `(-2657, -4151)`); if Scene 7 relocation fails or doesn't move near anchor, abort Scene 7 and switch smoothly to **Procedural Hover Fallback** (`SET_ENTITY_COORDS` + `SET_ENTITY_ROTATION` smooth descent -> slow overhead hover/orbit -> ascent, preserving the prop's 57 built-in lights).
-   - **Iteration 10 (current):** as iteration 9, plus:
+   - **Iteration 11 (current):** as iteration 10, plus:
+     - **The beams follow the player across the map: the managed lights' carrier is moved (`OP_VL_MOVE`).**
+       - **Why.** PID 222, 22:48-22:53, at a stash house kilometres from downtown: the active-combatant fix already in this tree worked (`threats=7` at 22:48:29, `hits=7` at 22:48:34), but the user saw no laser beam ("激光束怎么没了"). Every bolt and purge volley still logged `vlights=9 dirty_ok=9 s_vol=9` and `flags 0x2004000->0x2005000`, so the source lights were rebuilt and patched. Yet every manager line (21:26:58, 22:03:00, 22:49:57, 22:53:08) showed `carrier=0x100ad1`, the carrier made by the session's first light at 20:43-20:45 downtown. Iteration 9 had named this risk.
+       - **What the engine does** (`G06785190`, VA `06B85190`).
+         - **The S origin is the carrier.** While its handle `H+48` is live, the task takes the S origin from the carrier itself (`+0x25..+0xA2`). It looks the handle up in the pool `[0DCEBCB0]` = {`+0` base, `+8` u32 stride, `+20` the u32 flags, `+28` u32 mask}: live when every mask bit is set in `flags[h & 1FFFF]` and `flags & 7FE0000 == h & FFFE0000`. The origin is the entity's `+70` decoded. `G053A13A0` then stores `S+10 = M+10 - origin` (`053A14A7`).
+         - **Where the carrier comes from.** Only a dead handle makes one: the light create `G06C92710` -> `G053A24B0` -> `G063AC850`, at the focus entity (`0D820370`/`0D820374`, else the handle `0A8BCE28`, else `0D820380`). Only photo mode's exit native `G06C92AE0` destroys it (`G02B080E0(entity, 0)`; the stale generation then fails the lookup). The manager shutdown `G053A1E30` never touches it. Outside photo mode nothing moves it, so a carrier made downtown stays downtown for the whole session.
+         - **The refresh** (`+0x1AC..+0x23A`). It runs only for a live carrier, once a rebuilt row had `+80 == 1`; the position and direction setters (`G06C93570`, `G06C93950`) set that byte, so every volley's rows do. The task re-encodes the origin into `+70`, then calls:
+           - `[vtbl+1A8]`, devirtualised `G00362840`: the entity's world update. Called off the main thread, it queues the entity at `0B171D58` instead.
+           - `G0017F8A0([+9C])`, `[vtbl+1C8](entity, 0, 1)` and `G0017CAD0([+9C])`, which sets `+75 = 1`.
+           - With `+EE & 0x40` set, it also writes the origin to `G0017CB30([+9C])+90`.
+
+           Writing `+70` and then calling `[vtbl+1A8]` is how the engine moves an entity: 8 sites do it, among them the SetMatrix `G03719821` (it writes `+40/+50/+60/+70`, then calls `[vtbl+1A8]`). Our own flush has run this refresh on every lock since iteration 9; until now it always wrote back the same position.
+         - **The encoding.** `+70`/`+74` hold the x/y remainders, `+78` holds z, and `+7C`/`+7E` hold the int16 sectors.
+           - Decode: sector x 32 + remainder. The constants are the mask `09AAAED0` and the scale `09AABB80` {32, 32, 0, 0}.
+           - Encode: x/32 and y/32 truncated toward zero. The constants are `09C7E004` (32.0, through rcpps and one Newton step) and `09C7A2DC` (1.0).
+       - **Rejected.** Destroying and recreating the carrier, either by photo mode's `G02B080E0` or by killing `H+48` and letting `G053A24B0` make a new one, destroys the entity that holds the rows' S list. That relies on the S reference counts (a dangling S risk) and changes the handle. `SET_ENTITY_COORDS` needs a script GUID, and a pool handle has none.
+       - **The move.** `OP_VL_MOVE` is thunk op 10 (tag `ufo.vmthunk.v8`, 2557 B, 0 RIP-relative references). Ops 9 and 10 share one path. In one script-thread call, it re-checks:
+         - the flush's checks: the manager, and not photo mode (`0x200`, `0x202`);
+         - the carrier: `H+48` equals the handle the payload read and is live in its pool exactly as the task looks it up, else `0x203`;
+         - the rows: `H+3C == 0`, at most 64 rows, and exactly the payload's count of rows not deleted, else `0x205`;
+         - the dirty bytes: every live row dirty and at least one with `+80 == 1`, else `0x206`. This guarantees the task rebuilds every S around the new origin and runs the refresh.
+
+         Only then does it store the 16 bytes at `entity+70` in one `movdqu` (the task's own store) and run the task. The task decodes the new origin, rebuilds each S around it and re-registers the carrier through its own refresh. No entity is made or destroyed, no handle changes, no S changes owner, and no eboot code is written.
+       - **When.** At the lock only (`vl_adopt` -> `vl_lock_flush`), when the carrier is more than 60 m from the player (`ppos`, else the lock's player position). It never runs in photo mode, with a deferred entry, or with a live row that is not this volley's; the payload checks this, then the thunk checks it again.
+         - **A refusal** (`0x203`/`0x205`/`0x206`) falls back to the plain flush, so the beams come out as in iteration 10, at the old carrier: `UFO: vlight carrier kept reason=foreign|deferred|carrier|rows|clean carrier=0x%x d=%.0f`.
+         - **A move** logs `UFO: vlight carrier move carrier=0x%x from=x,y,z d=%.0f rows=%d status=%d`.
+         - **The lock line** gains `carrier_d=%.0f moved=%d`: the carrier's distance from the player after the task (`-1` if unknown), and whether the lock moved it.
+       - **Verified at run time (`n->move_ok`, on top of `flush_ok`).** Checked: the task's 125-byte carrier block at `+0x25` and its 142-byte refresh block at `+0x1AC`; the decode mask and scale (16 B each); the 32.0 and 1.0 the blocks name. Any mismatch logs `UFO: managed-light carrier blocks at 06b85190 changed, carrier move off`, and the beams behave as in iteration 10.
+       - **Tests.** 34 desktop groups. The fake models the carrier pool, the S origin, the task's refresh and a "registered where it is" invariant, now part of `clean()`. The new `carrier` group covers:
+         - a 2.5 km drive: the carrier is stored in the engine's encoding of the player's negative, fractional position before any S is rebuilt (one task run, no plain flush first), each S sits on its beam, and the beams are drawn at the strike;
+         - the move off: the same drive draws nothing, as in the live failure;
+         - the 40 m and 61 m cases, and a dead carrier made again at the player;
+         - photo mode at the start, before the lock, and inside the op;
+         - lights not ours: in use at the start, made before the lock, or appearing inside the op;
+         - a deferred entry, a replaced carrier and clean rows.
+
+         All 10 mutants were caught.
+       - **Residual risk.** The engine's world update has moved this carrier only in the desktop fake, so the console must confirm it. The payload only strikes outdoors, so the carrier's interior membership was not looked at. Released rows keep dark S at their old offsets.
+     - **Preserved.** The stash-house active-combatant fix already in this tree (`occupant_ex`: mission peds in combat qualify; `UFO: peds raw=...`), unchanged.
+     - **Totals.** 117 handlers (25 optional), 25 hash sites, 2 runtime-checked task blocks. See `docs/NATIVES_VERIFIED.md` "第十一轮".
+   - **Iteration 10:** as iteration 9, plus:
      - **The daytime sky goes overcast while the saucer is out** (PID 178 20:52: "白天还是不够亮…白天飞船出现时，调成阴天？"). At hour 13 the hull at 3.5M / 8M and the beams at vol 15000 still washed out under a clear noon sky with near-zero fog. The live log confirmed iteration 9's flush (`dirty_ok=N s_vol=N`, `flags 0x2004000->0x2005000`, `tries=1`, 25-56 ms, `left=0`) and the hum fix.
        - **The story mission never shows its saucer by day.** `ufoabductionretrievealien` (Xbox `ufo_x324.dis`) calls no weather native. It calls `SET_CLOCK_TIME(0, 0, 0)` at all 5 sites, each followed by `PAUSE_CLOCK(1, 0)`.
        - **Five optional natives (`n->wx_ok`).** Each is checked at run time on its 16-byte prologue and on the movabs of its own hash. A mismatch turns off only the sky; the PID is kept.
