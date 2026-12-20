@@ -165,7 +165,7 @@ static const char *waiting(void) {
 
 void ufo_init(Ufo *u, const atomic_bool *cancel) {
     *u=(Ufo){.n.cancel=cancel,.bank=-1,.sounds={-1,-1,-1},.threats=-1,.vl_idx={-1,-1,-1,-1,-1,-1,-1,-1,-1},
-             .hour=DEFAULT_HOUR,.band=BAND_DAY,.vl_band=BAND_DAY};
+             .hour=DEFAULT_HOUR,.band=BAND_DAY,.vl_band=BAND_DAY,.tc_idx=-1};
     _Static_assert(UFO_VLIGHTS==9 && BEAM_MAX<=UFO_VOLLEY, "vl_idx initialiser: every row untracked");
     TEXT(env,"%s",waiting());
     TEXT(phase,"待命中 · 仅限室外露天呼叫");
@@ -1096,43 +1096,47 @@ enum { WX_OFF, WX_ON, WX_BACK };
 static bool wx_day(int hour) { return hour>=6 && hour<=19; }
 static bool wx_leftover(const Ufo *u) { return u->wx!=WX_OFF; }
 
-// The persisted type and the transition's target as the game has them now (hashes, 0: none) and,
-// when next is given, the forecast's next type and the frozen flag. One round trip.
-static bool wx_query(Ufo *u, uint32_t *held, uint32_t *target, uint32_t *next, bool *frozen) {
+// The persisted type, the transition's target (hashes, 0: none) and the frozen flag as the game has
+// them now and, when next is given, the forecast's next type. One round trip; every path that may
+// write reads all three first, and writes nothing when this fails.
+static bool wx_query(Ufo *u, uint32_t *held, uint32_t *target, bool *frozen, uint32_t *next) {
     UfoNative *n=&u->n;
     uint32_t out[2]={0,0};
-    UfoCall q[3]={UCALL(U_WX_HELD,n->scratch+S_WX,n->scratch+S_WX+4),UCALL(U_WX_NEXT),UCALL(U_WX_FROZEN)};
+    UfoCall q[3]={UCALL(U_WX_HELD,n->scratch+S_WX,n->scratch+S_WX+4),UCALL(U_WX_FROZEN),UCALL(U_WX_NEXT)};
     uint64_t r[3][3];
-    if (!ufo_write(n,S_WX,out,8) || !ufo_batch(n,q,next ? 3 : 1,r) || !ufo_read(n,n->scratch+S_WX,out,8))
+    if (!ufo_write(n,S_WX,out,8) || !ufo_batch(n,q,next ? 3 : 2,r) || !ufo_read(n,n->scratch+S_WX,out,8))
         return false;
     *held=out[0];
     *target=out[1];
-    if (next) {
-        *next=(uint32_t)r[1][0];
-        *frozen=(uint8_t)r[2][0]!=0;
-    }
+    *frozen=(uint8_t)r[1][0]!=0;
+    if (next) *next=(uint32_t)r[2][0];
     return true;
 }
+// One of the types we ask for, as the game reads it back (legacy overcast reads back as AM_Overcast).
+static bool wx_ours(uint32_t h) { return h==UFO_WX_DARK || h==UFO_WX_OVERCAST; }
 
-// The arrival in daylight: overcastdark, else overcast when the table lacks it, the type taken
-// read back as the transition's target. A sky still ours from the sortie before keeps its saved
-// type: back-to-back calls never save our own overcast as the player's weather.
+// The arrival in daylight: AM_Overcast, else overcast when the table lacks it, the type taken read
+// back as the transition's target. A sky still ours from the sortie before keeps its saved type:
+// back-to-back calls never save our own overcast as the player's weather. Still ours: not frozen,
+// nothing but our type held, and nothing on its way but ours or (our return asked for) the
+// forecast's type we saved; anything else (a mission's or another mod's) is never overwritten.
 static void wx_arrive(Ufo *u) {
     UfoNative *n=&u->n;
     u->wx_due=false;
     if (!n->wx_ok || !u->hour_known || !wx_day(u->hour)) return;   // no clock: maybe night
     uint32_t held, target, next;
     bool frozen, kept=false;
-    if (!wx_query(u,&held,&target,&next,&frozen)) {
+    if (!wx_query(u,&held,&target,&frozen,&next)) {
         u->wx_due=true;
         u->wx_next=ufo_now()+1;
         return;
     }
     if (u->wx!=WX_OFF) {
-        // Ours: our type held or on its way, the forecast's on its way back, or nothing held any more.
-        kept=(!held || held==u->wx_type) && (!target || target==u->wx_type || u->wx==WX_BACK) && !frozen;
+        kept=!frozen && (!held || held==u->wx_type) &&
+             (!target || target==u->wx_type || (u->wx==WX_BACK && target==u->wx_saved));
         if (!kept) {
-            phone_log("UFO: weather changed by the game (held=0x%08x target=0x%08x), ours dropped",held,target);
+            phone_log("UFO: weather changed by the game (held=0x%08x target=0x%08x frozen=%d), ours dropped",
+                      held,target,frozen);
             u->wx=WX_OFF;
         }
     }
@@ -1150,11 +1154,22 @@ static void wx_arrive(Ufo *u) {
                       UCALL(U_WX_HELD,n->scratch+S_WX,n->scratch+S_WX+4)};
         uint64_t r[2][3];
         if (!ufo_write(n,S_WX,out,8) || !ufo_batch(n,c,2,r) || !ufo_read(n,n->scratch+S_WX,out,8)) {
+            // No answer: the transition may have landed (or land late). Always claim WX_ON (even
+            // on back-to-back calls when u->wx was WX_BACK, keeping u->wx_saved) so DEPART,
+            // teardown or the reaper reads the sky before writing anything instead of skipping leave.
+            u->wx=WX_ON;
+            u->wx_type=types[i];
+            u->wx_tries=0;
             u->wx_due=true;
             u->wx_next=ufo_now()+1;
             return;
         }
         if (!out[1]) continue;   // not in the game's table: nothing changed
+        if (!wx_ours(out[1])) {
+            phone_log("UFO: weather overcast not taken (target=0x%08x), sky left alone",out[1]);
+            u->wx=WX_OFF;
+            return;
+        }
         u->wx=WX_ON;
         u->wx_type=out[1];
         u->wx_tries=0;
@@ -1167,14 +1182,18 @@ static void wx_arrive(Ufo *u) {
 
 // Leaving: SET_WEATHER_TYPE_OVERTIME_PERSIST(ours, WX_SNAP, WX_OUT): ours is in place already, then
 // the engine's own return to the forecast, whose end clears the persisted type: the cycle runs
-// again even if the payload stops right after. A sky someone else changed is left as it is. False
-// if the game did not answer (asked again by teardown or the reaper).
+// again even if the payload stops right after. Only a sky still ours is given back: not frozen,
+// held and target each ours or none, at least one of them ours; anything else (a mission's or
+// another mod's weather, a frozen sky) is left as it is, nothing written. False if the game did
+// not answer (asked again by teardown or the reaper).
 static bool wx_leave(Ufo *u) {
     if (u->wx!=WX_ON) return true;
     uint32_t held, target;
-    if (!wx_query(u,&held,&target,NULL,NULL)) return false;
-    if (held!=u->wx_type && target!=u->wx_type) {
-        phone_log("UFO: weather changed by the game (held=0x%08x target=0x%08x), not restored",held,target);
+    bool frozen;
+    if (!wx_query(u,&held,&target,&frozen,NULL)) return false;
+    if (frozen || (held && held!=u->wx_type) || (target && target!=u->wx_type) || (!held && !target)) {
+        phone_log("UFO: weather changed by the game (held=0x%08x target=0x%08x frozen=%d), not restored",
+                  held,target,frozen);
         u->wx=WX_OFF;
         return true;
     }
@@ -1187,28 +1206,31 @@ static bool wx_leave(Ufo *u) {
 }
 
 // The return's end: nothing persisted and nothing on its way (the forecast's type in place, the
-// cycle running). A return that never started (ours still held, no transition WX_CHECK s on) is
+// cycle running). Frozen, or held by anything but ours, or on its way to anything but ours or the
+// saved type: taken over, dropped without a write (never the old saved type over a mission's sky).
+// A return that never started (ours still held, nothing on its way, not frozen, WX_CHECK s on) is
 // asked again; after WX_GIVEUP the saved type goes in at once with the persisted type cleared
-// (SET_WEATHER_TYPE_NOW_PERSIST(saved, 1, 0, 0, 0, 0, 0): G014F29F0). A sky someone else took
-// over is theirs. True once nothing is left to do.
+// (SET_WEATHER_TYPE_NOW_PERSIST(saved, 1, 0, 0, 0, 0, 0): G014F29F0). True once nothing is left to do.
 static bool wx_settle(Ufo *u) {
     if (u->wx==WX_ON) return wx_leave(u) && u->wx==WX_OFF;
     if (u->wx!=WX_BACK) return true;
     double age=ufo_now()-u->wx_at;
     if (age<WX_SNAP+WX_OUT+0.3) return false;
     uint32_t held, target;
-    if (!wx_query(u,&held,&target,NULL,NULL)) return false;
+    bool frozen;
+    if (!wx_query(u,&held,&target,&frozen,NULL)) return false;
+    if (frozen || (held && held!=u->wx_type) || (target && target!=u->wx_type && target!=u->wx_saved)) {
+        phone_log("UFO: weather taken over (held=0x%08x target=0x%08x frozen=%d), ours dropped",held,target,frozen);
+        u->wx=WX_OFF;
+        return true;
+    }
     if (!held && !target) {
         phone_log("UFO: weather restored prev=0x%08x after %.1f s",u->wx_saved,age);
         u->wx=WX_OFF;
         return true;
     }
-    if (held && held!=u->wx_type) {
-        phone_log("UFO: weather changed by the game (held=0x%08x target=0x%08x), not restored",held,target);
-        u->wx=WX_OFF;
-        return true;
-    }
     if (target || age<WX_CHECK) return false;   // the return under way
+    phone_log("UFO: weather return not started after %.1f s, retry",age);
     if (u->wx_tries<WX_GIVEUP || !u->wx_saved) {
         u->wx=WX_ON;
         wx_leave(u);
@@ -1219,6 +1241,132 @@ static bool wx_settle(Ufo *u) {
     u->wx=WX_OFF;
     return true;
 }
+
+// ---- The daytime fog (iteration 12; ufo_natives.h UFO_TC_FOG) ----
+// With the overcast, a dark low-pressure + mist modifier (W_MOD_atmos_midLowPressure at
+// UFO_TC_FOG_STRENGTH) in the shared timecycle modifier slot, under the same clock rule. The slot is borrowed only while nobody has it
+// (no modifier, no transition in or out) and only ever touched again while it still holds our index
+// with nothing pending: a mission's or another mod's modifier is never faded, cleared or re-strengthened.
+// DEPART fades ours out in UFO_TC_FOG_OUT s; the engine's fade end leaves the strength at ours, so
+// the reaper puts the saved one back once the slot is free. /stop (no reaper after it) clears ours.
+enum { TC_OFF, TC_ON, TC_BACK };
+#define TC_CHECK 6.0   // s after the fade-out was asked: one that never ran is cleared
+static bool tc_leftover(const Ufo *u) { return u->tc!=TC_OFF; }
+static bool tc_read(Ufo *u, UfoTc *s) { return ufo_read(&u->n,UFO_TC_STATE,s,sizeof *s); }
+static bool tc_free(const UfoTc *s) { return s->current==-1 && s->target==-1 && !s->out; }
+// Ours: strictly our verified modifier index, nothing on its way in. Never guess ownership by
+// matching strength alone (a third-party mission modifier could also use 0.20).
+static bool tc_mine(const Ufo *u, const UfoTc *s) {
+    return u->tc_idx>=0 && s->current==u->tc_idx && s->target==-1;
+}
+static void tc_lost(Ufo *u, const UfoTc *s, const char *why) {
+    phone_log("UFO: fog %s (current=%d target=%d out=%d strength=%.2f idx=%d), left alone",why,s->current,
+              s->target,s->out,s->strength,u->tc_idx);
+    u->tc=TC_OFF;
+}
+
+// The arrival in daylight, with the overcast: SET, STRENGTH and GET in one batch, the index read back.
+// A free slot's strength is saved (put back at the end); ours from the sortie before (on or fading)
+// keeps the saved one, its fade cut by CLEAR first (SET keeps the out flag).
+static void tc_arrive(Ufo *u) {
+    UfoNative *n=&u->n;
+    if (!n->tc_ok || !u->hour_known || !wx_day(u->hour)) return;
+    UfoTc s;
+    bool kept=false;
+    if (!tc_read(u,&s)) {
+        if (!u->tc_left) phone_log("UFO: fog skipped (slot unreadable)");
+        u->tc_left=true;
+        return;
+    }
+    if (u->tc!=TC_OFF) {
+        kept=tc_mine(u,&s) || tc_free(&s);
+        if (!kept) tc_lost(u,&s,"taken over");
+    }
+    if (!kept) {
+        // (a NaN or infinity fails the range: PS5's isfinite warns, a _Generic over qualified types)
+        if (!tc_free(&s) || !(s.strength>=0 && s.strength<=1)) {
+            if (!u->tc_left) phone_log("UFO: fog skipped (slot busy current=%d target=%d out=%d strength=%.2f)",
+                                       s.current,s.target,s.out,s.strength);
+            u->tc_left=true;
+            return;
+        }
+        u->tc_saved=s.strength;
+    }
+    UfoCall c[4];
+    int k=0;
+    if (s.out) c[k++]=UCALL(U_TC_CLEAR);
+    c[k++]=UCALL(U_TC_SET,UFO_TC_FOG);
+    c[k++]=UCALL(U_TC_STRENGTH,fbits(UFO_TC_FOG_STRENGTH));
+    c[k++]=UCALL(U_TC_GET);
+    uint64_t r[4][3];
+    if (!ufo_batch(n,c,k,r)) {
+        // No answer: only claim TC_ON if we already know UFO_TC_FOG's verified runtime
+        // index in this game process; otherwise refuse to guess ownership by strength alone.
+        if (u->tc_idx>=0) {
+            u->tc=TC_ON;
+            phone_log("UFO: fog set unconfirmed (no answer, idx=%d)",u->tc_idx);
+        } else {
+            u->tc=TC_OFF;
+            phone_log("UFO: fog set unconfirmed (no answer, index unknown)");
+        }
+        return;
+    }
+    int idx=(int32_t)r[k-1][0];
+    if (idx<0) {   // the modifier is not in this game's table: current stays -1, our strength undone
+        NC(U_TC_STRENGTH,NULL,fbits(u->tc_saved));
+        u->tc=TC_OFF;
+        phone_log("UFO: fog unavailable (modifier 0x%08x not in the table)",UFO_TC_FOG);
+        return;
+    }
+    u->tc=TC_ON;
+    u->tc_idx=idx;
+    phone_log("UFO: fog %s mod=0x%08x idx=%d strength=%.2f",kept ? "kept" : "set",UFO_TC_FOG,idx,UFO_TC_FOG_STRENGTH);
+}
+
+// Leaving (DEPART, else teardown, else the reaper): ours fades out in UFO_TC_FOG_OUT s. False if
+// the game did not answer.
+static bool tc_leave(Ufo *u) {
+    if (u->tc!=TC_ON) return true;
+    UfoTc s;
+    if (!tc_read(u,&s)) return false;
+    if (!tc_mine(u,&s)) {
+        tc_lost(u,&s,"not ours any more");
+        return true;
+    }
+    if (!NC(U_TC_OUT,NULL,fbits(UFO_TC_FOG_OUT))) return false;
+    u->tc=TC_BACK;
+    u->tc_at=ufo_now();
+    phone_log("UFO: fog fading out idx=%d in %.1f s",u->tc_idx,UFO_TC_FOG_OUT);
+    return true;
+}
+
+// The fade's end (current -1, nothing pending): the saved strength back in one call. Ours still in
+// place with no fade running TC_CHECK s on (or quit: /stop, no reaper after it): CLEAR and the saved
+// strength. Anything else in the slot: theirs. True once nothing is left to do.
+static bool tc_settle(Ufo *u, bool quit) {
+    if (u->tc==TC_OFF) return true;
+    if (u->tc==TC_ON && !quit) return tc_leave(u) && u->tc==TC_OFF;
+    UfoTc s;
+    if (!tc_read(u,&s)) return false;
+    if (u->tc==TC_BACK && tc_free(&s)) {
+        if (!NC(U_TC_STRENGTH,NULL,fbits(u->tc_saved))) return false;
+        phone_log("UFO: fog restored idx=%d strength=%.2f",u->tc_idx,u->tc_saved);
+        u->tc=TC_OFF;
+        return true;
+    }
+    if (!tc_mine(u,&s)) {
+        tc_lost(u,&s,"taken over");
+        return true;
+    }
+    if (!quit && (s.out || ufo_now()-u->tc_at<TC_CHECK)) return false;   // the fade under way
+    UfoCall c[2]={UCALL(U_TC_CLEAR),UCALL(U_TC_STRENGTH,fbits(u->tc_saved))};
+    uint64_t r[2][3];
+    if (!ufo_batch(&u->n,c,2,r)) return false;
+    phone_log("UFO: fog cleared idx=%d strength=%.2f (%s)",u->tc_idx,u->tc_saved,quit ? "stop" : "the fade never ran");
+    u->tc=TC_OFF;
+    return true;
+}
+static bool sky_leftover(const Ufo *u) { return wx_leftover(u) || tc_leftover(u); }
 
 static void audio(Ufo *u, int slot) {
     static const uint32_t event[]={0xB1809F27u,0xBFFB41FFu,0xE40C3DDAu};
@@ -1377,6 +1525,7 @@ static bool transition(Ufo *u, UfoPhase phase) {
     if (phase==DEPART) {
         stop_sound(u,0);
         wx_leave(u);   // the sky clears as it leaves (teardown and the reaper ask again)
+        tc_leave(u);   // and the fog fades out
     }
     return true;
 }
@@ -2714,12 +2863,13 @@ static void reap(Ufo *u) {
     bool answered=false;
     if (present(u->stranded)) answered=(gone=remove_ship(u,u->stranded))>=0;
     bool cleared=true;
-    if ((leftover(u) || sound_leftover(u) || wx_leftover(u)) && !u->view.active) {
+    if ((leftover(u) || sound_leftover(u) || sky_leftover(u)) && !u->view.active) {
         uint32_t old=n->sid;
         if ((n->sid && !n->owner_lost) || ufo_pin(n)) {
             if (leftover(u) || sound_leftover(u)) cleared=release(u);
             if (sound_leftover(u)) cleared=sounds_off(u) && cleared;
             if (wx_leftover(u)) cleared=wx_settle(u) && cleared;
+            if (tc_leftover(u)) cleared=tc_settle(u,false) && cleared;
             answered=true;
         } else {
             n->sid=old;
@@ -2739,7 +2889,7 @@ static void reap(Ufo *u) {
         phone_log("UFO: stranded ship removed tries=%d",u->reap_tries);
         u->stranded=(Guid){0};
     }
-    if (cleared && !leftover(u) && !sound_leftover(u) && !wx_leftover(u) && gone==1) {
+    if (cleared && !leftover(u) && !sound_leftover(u) && !sky_leftover(u) && gone==1) {
         if (u->reap_tries>1) phone_log("UFO: reaper done tries=%d",u->reap_tries);
         u->reap_tries=u->reap_fails=0;
         return;
@@ -2747,13 +2897,14 @@ static void reap(Ufo *u) {
     if (u->reap_fails==3)
         phone_log("UFO: game not answering, reaper retries every %.0f s",STALL_BACKOFF);
     else if (u->reap_tries==1 || !(u->reap_tries%30))
-        phone_log("UFO: reaper tries=%d ship=%s lifted=%d lights=%d loops=%d sounds=%d bank=%d weather=%d (%s)",
+        phone_log("UFO: reaper tries=%d ship=%s lifted=%d lights=%d loops=%d sounds=%d bank=%d weather=%d fog=%d (%s)",
                   u->reap_tries,present(u->stranded) ? "present" : "gone",u->floating_n,u->vl_n,
                   (u->fx_loop[0]>0)+(u->fx_loop[1]>0),(u->sounds[0]>=0)+(u->sounds[1]>=0)+(u->sounds[2]>=0),
-                  u->bank>=0,u->wx,gone<0 ? "no owner" : "exists");
+                  u->bank>=0,u->wx,u->tc,gone<0 ? "no owner" : "exists");
 }
 
-static void teardown(Ufo *u) {
+// quit: /stop, a game event or a process change; ufo_init follows and no reaper runs after it.
+static void teardown(Ufo *u, bool quit) {
     UfoNative *n=&u->n;
     uint32_t sid=n->sid;
     bool lost=false;   // the owner was lost, even if a responsive script took the ship over
@@ -2774,6 +2925,8 @@ static void teardown(Ufo *u) {
         // The sky back to the forecast if DEPART did not get there (a recall, a cancel, /stop: the
         // engine finishes the return by itself), else the reaper asks until it went through.
         if (!wx_leave(u)) phone_log("UFO: weather return kept for the reaper");
+        // The fog fades out if DEPART did not get there (on quit: below).
+        if (!quit && !tc_leave(u)) phone_log("UFO: fog kept for the reaper");
         if (u->fx_requested) for (int i=0;i<FX_ASSETS;i++) NC(U_FX_REMOVE,NULL,fx_assets[i]);
         if (u->task && !present(u->ship)) {
             // Collect a creation racing an abort. Never submit the create twice.
@@ -2808,14 +2961,25 @@ static void teardown(Ufo *u) {
         if (u->streamed) NC(U_UNSTREAM,NULL,UFO_MODEL64);
         if (u->requested) NC(U_RELEASE,NULL,UFO_MODEL32);
     }
+    // On quit no reaper follows: the sky still ours is given back now, through the last owner when
+    // no sortie has one (never a probe of every script: a game not answering costs one timeout).
+    // The return is the engine's to finish; ours in the timecycle slot (on, or fading: a finished
+    // fade leaves its strength) is cleared at once.
+    if (quit && current && sky_leftover(u) && n->verified && !n->owner_lost) {
+        if (!n->sid) n->sid=n->last_sid;
+        if (n->sid && !wx_leave(u)) phone_log("UFO: weather return lost at quit (no answer)");
+        if (n->sid && !tc_settle(u,true)) phone_log("UFO: fog left at quit (no answer)");
+    }
     // A new game process (or none) took every sound with it.
     if (!current || !ufo_current(n)) {
         u->bank=-1;
         for (int i=0;i<3;i++) u->sounds[i]=-1;
         u->vl_flush_due=false;
         u->wx=WX_OFF;   // and its weather
+        u->tc=TC_OFF;   // and its timecycle
+        u->tc_idx=-1;
     }
-    if ((leftover(u) || sound_leftover(u) || wx_leftover(u)) && !present(u->stranded)) {
+    if ((leftover(u) || sound_leftover(u) || sky_leftover(u)) && !present(u->stranded)) {
         u->next_reap=ufo_now()+2;
         u->reap_tries=u->reap_fails=0;
     }
@@ -2839,7 +3003,7 @@ static void teardown(Ufo *u) {
     u->phone_closed=u->phone_latched=false;
     u->fx_ready=u->emit_ok=0;
     u->requested=u->streamed=u->hum=u->running=false;
-    u->wx_due=u->wx_left=false;
+    u->wx_due=u->wx_left=u->tc_left=false;
     if (u->bank<0) u->bank_ready=false;
 }
 
@@ -2852,7 +3016,7 @@ static void notify_phase(Ufo *u, const char *msg) {
 }
 
 static void finish(Ufo *u, bool manual, const char *msg) {
-    teardown(u);
+    teardown(u,false);
     u->view.active=0;
     u->view.progress=manual ? 0 : 100;
     u->view.can_call=0;
@@ -2896,8 +3060,9 @@ static bool await_ship(Ufo *u) {
     if (!state) return ufo_now()-u->since<TASK_TIMEOUT;
     if (state<0) return false;
     u->task=0;
-    // Lit before its first visible frame: the mission's light set (ufo.cs 25430-25432),
-    // _SET_ENTITY_LIGHTS TRUE (+B0 bit 7, the ignore-day/night input of G00356A20), the
+    // Lit before its first visible frame: the base light set (ufo_natives.h UFO_LIGHT_BASE: 57
+    // lights, the 200 m blue downlight, none gated by wetness; asked once, hover() only rewrites
+    // the power), _SET_ENTITY_LIGHTS TRUE (+B0 bit 7, the ignore-day/night input of G00356A20), the
     // absolute intensity of the hour's band, then SET_ENTITY_VISIBLE, all in one batch (one
     // script frame).
     uint64_t hr=0;
@@ -2908,7 +3073,7 @@ static bool await_ship(Ufo *u) {
               u->n.clock_ok ? "" : " clock=off");
     _Static_assert(FX_ASSETS==3, "one request per asset below");
     UfoCall calls[4+FX_ASSETS]={
-        UCALL(U_LIGHT_GRP,G(u->ship),UFO_LIGHT_MISSION),
+        UCALL(U_LIGHT_GRP,G(u->ship),UFO_LIGHT_BASE),
         UCALL(U_ENT_LIGHTS,G(u->ship),1),
         UCALL(U_LIGHT_POWER,G(u->ship),fbits(b->cruise)),
         UCALL(U_SHOW,G(u->ship),1),
@@ -2922,6 +3087,7 @@ static bool await_ship(Ufo *u) {
     u->fx_since=ufo_now();
     u->next_glow=ufo_now()+0.4;
     wx_arrive(u);
+    tc_arrive(u);
     uint64_t h;
     if (u->bank>=0) {
         // Still held from a sortie whose sound the reaper is stopping: the same bank, reused.
@@ -3528,7 +3694,7 @@ static void idle(Ufo *u, bool call, bool quiet) {
 
 void ufo_step(Ufo *u, UfoPrefs prefs, int cmd, bool shown) {
     if ((cmd&(CMD_STOP|CMD_RESET)) || (u->n.pid && !ufo_current(&u->n))) {
-        teardown(u);
+        teardown(u,true);
         const atomic_bool *disarmed=u->disarmed;
         const atomic_bool *call_pending=u->call_pending;
         void (*publish)(Ufo *)=u->publish;
@@ -3542,7 +3708,7 @@ void ufo_step(Ufo *u, UfoPrefs prefs, int cmd, bool shown) {
         if (u->view.active) finish(u,true,"已紧急召回飞碟");
         return;
     }
-    if ((present(u->stranded) || ((leftover(u) || sound_leftover(u) || wx_leftover(u)) && !u->view.active)) &&
+    if ((present(u->stranded) || ((leftover(u) || sound_leftover(u) || sky_leftover(u)) && !u->view.active)) &&
         ufo_now()>=u->next_reap)
         reap(u);
     double now=ufo_now();

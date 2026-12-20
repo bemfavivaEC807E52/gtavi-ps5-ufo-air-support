@@ -213,7 +213,32 @@ const UfoHandler ufo_handlers[U_COUNT] = {
     [U_WX_FROZEN] = {0x06fc6450u, 0, 1, "WEATHER_FROZEN", {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x83,0x7f,0x10,0x00,0x48,0x89,0xfb,0x78,0x29}},
     [U_WX_SET] = {0x06fc52e0u, 7, 0, "WEATHER_NOW_PERSIST", {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x83,0x7f,0x10,0x00,0x48}},
     [U_WX_BACK] = {0x06fce180u, 3, 0, "WEATHER_OVERTIME_PERSIST", {0x55,0x48,0x89,0xe5,0x53,0x50,0x83,0x7f,0x10,0x00,0x48,0x89,0xfb,0x0f,0x88,0xa7}},
+    // The timecycle modifier slot (iteration 12, ufo_natives.h UFO_TC_STATE; re-opus-12 verify12.txt),
+    // all under the lock 0E6B6F10. GET_TIMECYCLE_MODIFIER_INDEX (G06B85DF0, 6C1D4C2C58FAC6BD): no
+    // argument, current sign-extended -> ret. SET_TIMECYCLE_MODIFIER (G06B87970, DF6B189FEBC2F881):
+    // the key's low 32 bits. SET_TIMECYCLE_MODIFIER_STRENGTH (G06B88150, 3AB3C0C80248B363): f32.
+    // SET_TRANSITION_OUT_OF_TIMECYCLE_MODIFIER (G06B8B680, DF26AA2B44938F80): f32 seconds.
+    // CLEAR_TIMECYCLE_MODIFIER (G06B84040, 29CB6E04F1C0B50D): no argument, no result.
+    [U_TC_GET] = {0x06f85df0u, 0, 1, "TIMECYCLE_INDEX", {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x83,0x7f,0x10,0x00,0x48,0x89,0xfb,0x78,0x29}},
+    [U_TC_SET] = {0x06f87970u, 1, 0, "TIMECYCLE_SET", {0x55,0x48,0x89,0xe5,0x53,0x50,0x83,0x7f,0x10,0x00,0x48,0x89,0xfb,0x0f,0x88,0x05}},
+    [U_TC_STRENGTH] = {0x06f88150u, 1, 0, "TIMECYCLE_STRENGTH", {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x83,0x7f,0x10,0x00,0x48,0x89,0xfb,0x78,0x2a}},
+    [U_TC_OUT] = {0x06f8b680u, 1, 0, "TIMECYCLE_OUT", {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x83,0x7f,0x10,0x00,0x48,0x89,0xfb,0x78,0x41}},
+    [U_TC_CLEAR] = {0x06f84040u, 0, 0, "TIMECYCLE_CLEAR", {0x83,0x7f,0x10,0x00,0x78,0x4f,0x55,0x48,0x89,0xe5,0x53,0x50,0x48,0x8d,0x1d,0xbd}},
 };
+
+// G06B85DF0 +0x1F: 48 63 05 disp32, 06B85E16 + disp = G0D79C344. G06B84040 +0x1B..+0x4A:
+// mov rax,3F800000FFFFFFFFh; mov [G0BF0D480],3; mov rdi,rbx; mov [G0D79C344],rax;
+// mov [G0D79C34C],-1; mov byte [G0D79C358],0.
+const uint8_t ufo_tc_get_site[7]={0x48,0x63,0x05,0x2e,0x65,0xc1,0x06};
+const uint8_t ufo_tc_clear_code[UFO_TC_CLEAR_LEN]={
+    0x48,0xb8,0xff,0xff,0xff,0xff,0x00,0x00,0x80,0x3f,0xc7,0x05,0x11,0x94,0x38,0x05,
+    0x03,0x00,0x00,0x00,0x48,0x89,0xdf,0x48,0x89,0x05,0xcb,0x82,0xc1,0x06,0xc7,0x05,
+    0xc9,0x82,0xc1,0x06,0xff,0xff,0xff,0xff,0xc6,0x05,0xce,0x82,0xc1,0x06,0x00,
+};
+_Static_assert(0x06f85df0u+UFO_TC_GET_SITE+7+0x06c1652eu==UFO_TC_STATE, "GET reads UFO_TC_STATE+0");
+_Static_assert(0x06f84040u+0x32+7+0x06c182cbu==UFO_TC_STATE &&
+               0x06f84040u+0x39+10+0x06c182c9u==UFO_TC_STATE+8 &&
+               0x06f84040u+0x43+7+0x06c182ceu==UFO_TC_STATE+0x14, "CLEAR writes current, target and out");
 
 // G06785190 (ufo_natives.h UFO_VL_FLUSH): push rbp .. sub rsp, then at +0x11 the manager load
 // 4C 8B 2D disp32 with 06B851A8 + disp = UFO_VL_MGR.
@@ -276,13 +301,20 @@ const UfoHashSite ufo_hash_sites[UFO_HASH_SITES] = {
     {U_WX_FROZEN,0x03c,{0x48,0xb9,0x74,0x17,0x6f,0x95,0xad,0x38,0x8f,0x53}},
     {U_WX_SET,0x1aa,{0x48,0xb9,0xe5,0xb0,0xe8,0xa6,0xa5,0xa4,0xf6,0x01}},
     {U_WX_BACK,0x0bd,{0x48,0xb9,0x1f,0xba,0x4b,0x17,0xbc,0xe5,0x71,0xb2}},
+    {U_TC_GET,0x03c,{0x48,0xb9,0xbd,0xc6,0xfa,0x58,0x2c,0x4c,0x1d,0x6c}},
+    {U_TC_SET,0x11b,{0x48,0xb9,0x81,0xf8,0xc2,0xeb,0x9f,0x18,0x6b,0xdf}},
+    {U_TC_STRENGTH,0x03d,{0x48,0xb9,0x63,0xb3,0x48,0x02,0xc8,0xc0,0xb3,0x3a}},
+    {U_TC_OUT,0x054,{0x48,0xb9,0x80,0x8f,0x93,0x44,0x2b,0xaa,0x26,0xdf}},
+    {U_TC_CLEAR,0x058,{0x48,0xb9,0x0d,0xb5,0xc0,0xf1,0x04,0x6e,0xcb,0x29}},
 };
 _Static_assert(U_VL_FIRST==U_FXL_LAST+1 && U_CLOCK==U_VL_LAST+1 && U_WX_FIRST==U_CLOCK+1 &&
-               U_WX_BACK==U_WX_FIRST+4 && U_COUNT==U_WX_BACK+1,
+               U_WX_LAST==U_WX_FIRST+4 && U_TC_FIRST==U_WX_LAST+1 && U_TC_LAST==U_TC_FIRST+4 &&
+               U_COUNT==U_TC_LAST+1 && U_COUNT==122 && UFO_HASH_SITES==30,
                "the optional handlers come last, in hash-site order");
 
 // The optional group a handler belongs to: its flag, and what goes off without it.
 static bool *optional_group(UfoNative *n, int id, const char **what) {
+    if (id>=U_TC_FIRST) { *what="timecycle (daytime fog)"; return &n->tc_ok; }
     if (id>=U_WX_FIRST) { *what="weather (daytime overcast)"; return &n->wx_ok; }
     if (id>=U_CLOCK) { *what="clock (day band)"; return &n->clock_ok; }
     if (id>=U_VL_FIRST) { *what="managed lights"; return &n->vl_ok; }
@@ -402,13 +434,13 @@ bool ufo_ready(UfoNative *n) {
 #endif
     n->ctl=fb_ctl();
     if (!n->ctl) return false;
-    n->fxl_ok=n->vl_ok=n->clock_ok=n->wx_ok=true;
+    n->fxl_ok=n->vl_ok=n->clock_ok=n->wx_ok=n->tc_ok=true;
     for (int i=0;i<U_COUNT;i++) {
         uint8_t code[16];
         const UfoHandler *h=&ufo_handlers[i];
         if (!ufo_read(n,h->va,code,16)) return false;
         if (expected(i,code)) continue;
-        // An optional group (iteration 8, 9, 10) only turns its own path off.
+        // An optional group (iteration 8, 9, 10, 12) only turns its own path off.
         if (i>=U_FXL_FIRST) {
             const char *what;
             *optional_group(n,i,&what)=false;
@@ -450,6 +482,16 @@ bool ufo_ready(UfoNative *n) {
                    q32==UFO_VL_SECTOR && q1==1.0f;
         if (!n->move_ok) phone_log("UFO: managed-light carrier blocks at %08x changed, carrier move off",UFO_VL_FLUSH);
     }
+    // The timecycle slot (iteration 12): read directly (ufo_core.c tc_read), so both of its readers
+    // and writers must name UFO_TC_STATE in this build, else no fog.
+    if (n->tc_ok) {
+        uint8_t get[7], clear[UFO_TC_CLEAR_LEN];
+        if (!ufo_read(n,ufo_handlers[U_TC_GET].va+UFO_TC_GET_SITE,get,sizeof get) ||
+            !ufo_read(n,ufo_handlers[U_TC_CLEAR].va+UFO_TC_CLEAR_AT,clear,sizeof clear)) return false;
+        n->tc_ok=!memcmp(get,ufo_tc_get_site,sizeof get) && !memcmp(clear,ufo_tc_clear_code,sizeof clear);
+        if (!n->tc_ok) phone_log("UFO: timecycle slot reads at %08x/%08x changed, timecycle (daytime fog) off",
+                                 ufo_handlers[U_TC_GET].va,ufo_handlers[U_TC_CLEAR].va);
+    }
     n->scratch=phone_data_alloc("ufo.scratch",4096);
     if (n->scratch<0x400000 || (n->scratch&15) || !ufo_current(n)) {
         phone_log("UFO: scratch allocation unavailable");
@@ -480,10 +522,10 @@ bool ufo_ready(UfoNative *n) {
     n->thunk_va=code_va;
     n->verified=true;
     phone_log("UFO: verified %d handlers, PID %d, vmthunk %llx (%u B), looped effects %s, managed lights %s, "
-              "flush %s, carrier move %s, clock %s, weather %s",
+              "flush %s, carrier move %s, clock %s, weather %s, timecycle %s",
               U_COUNT,n->pid,(unsigned long long)n->thunk_va,(unsigned)sizeof g_ufo_vmthunk_code,
               n->fxl_ok ? "on" : "off",n->vl_ok ? "on" : "off",n->flush_ok ? "on" : "off",n->move_ok ? "on" : "off",
-              n->clock_ok ? "on" : "off",n->wx_ok ? "on" : "off");
+              n->clock_ok ? "on" : "off",n->wx_ok ? "on" : "off",n->tc_ok ? "on" : "off");
     return true;
 }
 

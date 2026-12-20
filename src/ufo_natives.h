@@ -6,14 +6,24 @@
 #include <string.h>
 #include "phone.h"
 
-#define UFO_MODEL32 0x760AD746u
-#define UFO_MODEL64 UINT64_C(0x1A467930F5EBCBA0)
-// Light sets of ufo_ship_mission_proxy (levels.rpf am_lights_misc_metadata): CED505EF is
-// the 48-light all-zero "off" set, 9D07EF94 the 57-light set; a hash outside the table
-// (the mission's A8E6A681) selects the base set: the same 57 lights, 200 m blue downlight.
-// G063B5550 returns early when the hash equals the current one, so switching rebuilds.
-#define UFO_LIGHT_ON      0x9D07EF94u
-#define UFO_LIGHT_MISSION 0xA8E6A681u
+// Iteration 12: prop_am_light_ufo_01a (the story's Scene 16 template, ufo_ship_mission_proxy's
+// layout), not the proxy (re-codex-hurricane REPORT.md 4.1, ship.txt, lights.tsv). Both carry the
+// same 57 lights (46 cyan spots, 8 red, the centre disc, the blue downlight, the hull's white point),
+// but every one of the proxy's has the extra flag A+1F4 bit 2 (-> S+F0 & 4), and that bit multiplies
+// the light by the timecycle's light_override_tc_synced_intensity (G00E25FE7, G061C484D, G00357DBA,
+// G063C05BA), which MODULE_FireControl_Wetness (common.rpf, auto-applied) drives to 0 as the ground
+// gets wet: in heavy rain the whole proxy went dark but its grey hull. prop_am_light_ufo_01a's lights
+// have the bit clear (0/57 in both sets): the rest of each record is byte for byte the proxy's.
+// The 64-bit key keeps its leading zero (U_STREAM, OP_SPAWN, U_MODEL and U_CLOSEST compare all 64 bits).
+#define UFO_MODEL32 0xB724BA3Bu
+#define UFO_MODEL64 UINT64_C(0x0FE0916FD0A26A71)
+// Its light sets (levels.rpf am_lights_misc_metadata): 77A8F225 (6), 7A2508D1 (48, all power 0),
+// A8E6A681 (57, the blue downlight's range 60 m), and the base set (57, the downlight's 200 m).
+// U_LIGHT_GRP -> G063B5550 stores the hash at +4C and returns early when it is already there (or
+// is 0 on a fresh entity: why 0 cannot be asked for); G063B93DB then walks the extension's sets
+// (0x18 apart) for it and, on a miss, G063B5A9F builds the base set. 9D07EF94 is the proxy's
+// 57-light set and not one of this model's, so it always lands on the base set: 200 m.
+#define UFO_LIGHT_BASE 0x9D07EF94u
 // Particle assets / effects (lowercase JOAAT, present in the base particle lists).
 // Sizes are the unscaled fxlist values (Xbox data.rpf; the same path hashes are registered in
 // the PS5 ptfxassetinfo, 147/147: re-codex-iter8 fx/layers.txt). None of these effect rules
@@ -127,11 +137,37 @@ enum {
 // SET_WEATHER_TYPE_OVERTIME_PERSIST(type, s, r): to type in s, then back to the forecast in r
 // seconds and the cycle resumes (the engine finishes it on its own);
 // SET_WEATHER_TYPE_NOW_PERSIST(type, 1, 0, 0, 0, 0, 0): type at once, persist cleared (G014F29F0).
-// A type the table does not hold changes nothing. The arrival's sky: overcastdark (PS5 data.rpf's
-// forecast day templates run clouds -> overcastdark -> clouds), else overcast. The story UFO
-// mission calls no weather native: it sets the clock to 00:00:00 and pauses it (ufo_x324.dis).
-#define UFO_WX_DARK     0x19D4F1D9u   // overcastdark
+// A type the table does not hold changes nothing. The arrival's sky: AM_Overcast (common.rpf:
+// CLOUDSCAPE_THICKLAYER, W_MOD_precip_0, dry thick overcast) paired with W_MOD_atmos_midLowPressure
+// (sky_new_mie_absorption_intensity=14, cirrostratus=1, fog_density=0.0003, localApplyIndex=21
+// overriding Clear=20) for dark dry storm clouds + mist with zero rain/wind debris, else legacy
+// overcast. The story UFO mission calls no weather native: it sets the clock to 00:00:00 and
+// pauses it (ufo_x324.dis).
+#define UFO_WX_DARK     0x5EBC0DF0u   // AM_Overcast
 #define UFO_WX_OVERCAST 0xBB898D2Du   // overcast
+
+// The timecycle modifier slot (iteration 12, re-codex-hurricane api/tc.asm, tc-cycle.asm, clear.asm;
+// re-opus-12 verify12.txt). One shared script slot at RVA 0D79C344: +00 current (i32 index into the
+// modifier array G0D797170, -1 none), +04 strength (f32), +08 target (i32, a transition in, -1 none),
+// +0C weight, +10 step (f32), +14 out (u8, a transition out running). SET_TIMECYCLE_MODIFIER(key)
+// resolves the key (the 4 global remaps, then the sorted key table) to its index (-1 when unknown)
+// and writes current and target = -1, keeping strength and out; _STRENGTH writes strength as given;
+// SET_TRANSITION_OUT_OF_TIMECYCLE_MODIFIER(s) sets out, weight = strength, step = strength / s;
+// CLEAR writes current = target = -1, strength 1.0, out 0. The updater G00A70B10 counts an out down
+// (G00A732D4..330E, paused with the game) and at 0 clears current, out and weight but leaves the
+// strength. W_MOD_atmos_midLowPressure (Box/21, overrides Clear Box/20) sets Mie absorption 14.0,
+// cirrostratus 1.0, fog density 0.0003, and diffusion 0.10 for dark dry overcast + mist.
+#define UFO_TC_FOG UINT32_C(0x995B6359)   // W_MOD_atmos_midLowPressure (dry dark low-pressure + mist)
+#define UFO_TC_FOG_STRENGTH 1.00f
+#define UFO_TC_FOG_OUT 3.0f               // s of fade-out at DEPART
+#define UFO_TC_STATE UINT64_C(0x0DB9C344)
+// Verified at run time: GET_TIMECYCLE_MODIFIER_INDEX's +0x1F `movsxd rax,[rip+disp]` and CLEAR's
+// +0x1B..+0x4A (current+strength as one qword, target, out) name UFO_TC_STATE.
+#define UFO_TC_GET_SITE 0x1F
+#define UFO_TC_CLEAR_AT 0x1B
+#define UFO_TC_CLEAR_LEN 0x2F
+typedef struct { int32_t current; float strength; int32_t target; float weight, step; uint8_t out, pad[3]; } UfoTc;
+_Static_assert(sizeof(UfoTc)==0x18, "the slot's fields, current to out");
 
 typedef struct { uint64_t lo, hi; } Guid;
 typedef struct { float x, y, z, pad; } Vec;
@@ -167,6 +203,8 @@ typedef enum {
     U_CLOCK,
     // Iteration 10, optional: the weather (n->wx_ok; without it the sky is left alone).
     U_WX_NEXT, U_WX_HELD, U_WX_FROZEN, U_WX_SET, U_WX_BACK,
+    // Iteration 12, optional: the timecycle modifier slot (n->tc_ok; without it no fog).
+    U_TC_GET, U_TC_SET, U_TC_STRENGTH, U_TC_OUT, U_TC_CLEAR,
     U_COUNT
 } UfoId;
 #define U_FXL_FIRST U_FX_LOOP
@@ -174,6 +212,9 @@ typedef enum {
 #define U_VL_FIRST U_VL_CREATE
 #define U_VL_LAST U_VL_SHOW
 #define U_WX_FIRST U_WX_NEXT
+#define U_WX_LAST U_WX_BACK
+#define U_TC_FIRST U_TC_GET
+#define U_TC_LAST U_TC_CLEAR
 
 enum {
     UFO_OP_NEARBY = 1,
@@ -240,6 +281,9 @@ extern const uint8_t ufo_vl_flush_code[16], ufo_vl_flush_site[7];
 // (+UFO_VL_REFRESH_AT), the decode's mask and scale.
 extern const uint8_t ufo_vl_task_carrier[UFO_VL_CARRIER_LEN], ufo_vl_task_refresh[UFO_VL_REFRESH_LEN];
 extern const uint8_t ufo_vl_qmask[16], ufo_vl_qscale[16];
+// The timecycle slot's two runtime checks (iteration 12): U_TC_GET+UFO_TC_GET_SITE and
+// U_TC_CLEAR+UFO_TC_CLEAR_AT.
+extern const uint8_t ufo_tc_get_site[7], ufo_tc_clear_code[UFO_TC_CLEAR_LEN];
 
 typedef struct {
     int pid;
@@ -249,8 +293,9 @@ typedef struct {
     bool verified, rejected, cleanup, owner_lost, audio_timeout, pin_slow;
     // The optional handler groups verified (prologue and hash site): looped particle effects,
     // managed lights, the clock's hour, the weather; flush_ok: the managed lights' engine task
-    // (UFO_VL_FLUSH); move_ok: its carrier blocks and encoding as OP_VL_MOVE expects (iteration 11).
-    bool fxl_ok, vl_ok, clock_ok, wx_ok, flush_ok, move_ok;
+    // (UFO_VL_FLUSH); move_ok: its carrier blocks and encoding as OP_VL_MOVE expects (iteration 11);
+    // tc_ok: the timecycle slot's natives and their two reads of UFO_TC_STATE (iteration 12).
+    bool fxl_ok, vl_ok, clock_ok, wx_ok, flush_ok, move_ok, tc_ok;
     const atomic_bool *cancel;
     bool task_reported;
     const char *guard_role, *guard_step, *near_step;

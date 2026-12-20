@@ -180,6 +180,15 @@ struct Ufo {
     uint32_t wx_type, wx_saved;
     double wx_at, wx_next;
     bool wx_due, wx_left;
+    // The daytime dark low-pressure atmosphere & mist (iteration 12, ufo_core.c tc_arrive): tc
+    // TC_OFF, TC_ON (W_MOD_atmos_midLowPressure in the timecycle slot at UFO_TC_FOG_STRENGTH) or
+    // TC_BACK (fade-out asked for; the engine leaves strength at ours, restored once the slot is
+    // free). It outlives the sortie for the reaper. tc_idx: verified modifier index (-1 until read
+    // back); tc_saved: strength found in a free slot; tc_at: fade-out timestamp; tc_left: busy log.
+    int tc, tc_idx;
+    float tc_saved;
+    double tc_at;
+    bool tc_left;
 };
 UfoPrefs ufo_prefs(UfoPrefs prefs);
 void ufo_init(Ufo *u, const atomic_bool *cancel);

@@ -156,6 +156,17 @@ static struct {
     unsigned wx_end, wx_ret_ms;
     bool wx_persist_end, wx_return, wx_frozen, wx_no_dark, wx_stuck;
     int wx_sets, wx_backs, wx_nows, wx_queries;
+    // Iteration 12: the timecycle modifier slot (ufo_natives.h UFO_TC_STATE) as the natives and the
+    // updater G00A70B10 keep it, and the fade-out's end (ms); the table without Mangrove fog; the
+    // slot unreadable; its runtime checks changed (tc_corrupt 1 GET's read, 2 CLEAR's block); counts.
+    UfoTc tc;
+    unsigned tc_out_end;
+    bool tc_no_fog, tc_unreadable;
+    int tc_corrupt, tc_sets, tc_strengths, tc_outs, tc_clears, tc_gets;
+    // Weather races: our transition read back as another type (a global key remap), and the
+    // SET's answer lost wx_drop times (the transition lands, the round trip fails).
+    uint32_t wx_remap;
+    int wx_drop;
 } w;
 
 static Guid guid(int i) { return (Guid){i,i ? UINT64_C(0xabcde00000000000)+i : 0}; }
@@ -188,6 +199,23 @@ static void wx_tick(void) {
 }
 // The sky as nobody touched it: nothing persisted, nothing on its way, and nothing of ours left.
 static bool sky(void) { return !w.wx_held && !w.wx_target && !u.wx; }
+// The timecycle's modifier array: Mangrove fog at 7, another mission's modifier (TC_OTHER) at 3.
+enum { TC_FOG_IDX=7, TC_OTHER=0x3D6C2A11, TC_OTHER_IDX=3 };
+static int32_t tc_index(uint32_t key) {
+    return key==UFO_TC_FOG && !w.tc_no_fog ? TC_FOG_IDX : key==TC_OTHER ? TC_OTHER_IDX : -1;
+}
+// The updater: a transition in first (G00A70B10 tests target before anything); else an out at its
+// end clears current, out and weight; the strength stays (G00A732D4..330E).
+static void tc_tick(void) {
+    if (w.tc.target<0 && w.tc.current>=0 && w.tc.out && atomic_load(&millis)>=w.tc_out_end) {
+        w.tc.current=-1; w.tc.out=0; w.tc.weight=0;
+    }
+}
+// The slot as nobody touched it: free, at full strength, nothing of ours left.
+static bool tc_clean(void) {
+    return w.tc.current==-1 && w.tc.target==-1 && !w.tc.out && w.tc.strength==1.0f && !u.tc;
+}
+static void tc_reset(void) { w.tc=(UfoTc){.current=-1,.strength=1.0f,.target=-1}; }
 static int index_of(uint64_t va) {
     for (int i=0;i<U_COUNT;i++) if (ufo_handlers[i].va==va) return i;
     return -1;
@@ -500,6 +528,20 @@ static int read_game(uint64_t addr, void *p, uint32_t size) {
     int id=index_of(addr), rc;
     memset(p,0,size);
     if (site_read(addr,p,size)) return PHONE_GAME_OK;
+    // Iteration 12: the timecycle slot, and its two checks (GET's read, CLEAR's writes).
+    if (addr==UFO_TC_STATE) {
+        assert(size==sizeof(UfoTc));
+        if (w.tc_unreadable) return PHONE_GAME_FAULT;
+        memcpy(p,&w.tc,size);
+        return PHONE_GAME_OK;
+    }
+    if (addr==ufo_handlers[U_TC_GET].va+UFO_TC_GET_SITE || addr==ufo_handlers[U_TC_CLEAR].va+UFO_TC_CLEAR_AT) {
+        bool get=addr==ufo_handlers[U_TC_GET].va+UFO_TC_GET_SITE;
+        assert(size==(get ? sizeof ufo_tc_get_site : UFO_TC_CLEAR_LEN));
+        memcpy(p,get ? ufo_tc_get_site : ufo_tc_clear_code,size);
+        if (w.tc_corrupt==(get ? 1 : 2)) ((uint8_t *)p)[get ? 4 : 27]^=1;
+        return PHONE_GAME_OK;
+    }
     if (addr==UFO_VL_FLUSH) {
         // The managed lights' engine task: its prologue, then its manager load at +0x11.
         uint8_t *b=p;
@@ -998,6 +1040,7 @@ static int native(uint64_t fn, const uint64_t *a, int count, uint64_t *ret, unsi
     w.calls[id]++;
     w.seq++;
     wx_tick();
+    tc_tick();
     if (id==U_PLAYER && sid==SID) w.sid_players++;
     if (w.down_calls>0 && sid) {
         w.down_calls--;
@@ -1305,7 +1348,7 @@ static int native(uint64_t fn, const uint64_t *a, int count, uint64_t *ret, unsi
         w.ped_strikes[w.ped_shots++]=guid((int)x);
         break;
     case U_LIGHT_GRP:
-        assert(x==UFO && a[1]==guid(UFO).hi && a[2]==UFO_LIGHT_MISSION);
+        assert(x==UFO && a[1]==guid(UFO).hi && a[2]==UFO_LIGHT_BASE);
         break;
     case U_ENT_LIGHTS: assert(x==UFO && a[1]==guid(UFO).hi && a[2]==1); break;
     case U_LIGHT_POWER: {
@@ -1339,8 +1382,10 @@ static int native(uint64_t fn, const uint64_t *a, int count, uint64_t *ret, unsi
             break;
         }
         assert(h==UFO_WX_DARK || h==UFO_WX_OVERCAST);
-        w.wx_target=h; w.wx_end=atomic_load(&millis)+2500; w.wx_persist_end=true; w.wx_return=false;
+        w.wx_target=w.wx_remap ? w.wx_remap : h; w.wx_end=atomic_load(&millis)+2500; w.wx_persist_end=true;
+        w.wx_return=false;
         w.wx_sets++;
+        if (w.wx_drop>0) { w.wx_drop--; return PHONE_NATIVE_BUSY; }
         break;
     }
     case U_WX_BACK: {
@@ -1353,6 +1398,26 @@ static int native(uint64_t fn, const uint64_t *a, int count, uint64_t *ret, unsi
         w.wx_backs++;
         break;
     }
+    // The timecycle slot (ufo_natives.c): our fog only, only in daylight.
+    case U_TC_GET: *ret=(uint64_t)(int64_t)w.tc.current; w.tc_gets++; break;
+    case U_TC_SET:
+        assert((uint32_t)x==UFO_TC_FOG && w.hour>=6 && w.hour<=19);
+        w.tc.current=tc_index((uint32_t)x); w.tc.target=-1; w.tc_sets++;
+        break;
+    case U_TC_STRENGTH:
+        // Only ever ours (just set) or a free slot's: never someone else's modifier.
+        assert(f32(x)>=0 && f32(x)<=1 && w.tc.target==-1 && (w.tc.current==-1 || w.tc.current==TC_FOG_IDX));
+        w.tc.strength=f32(x); w.tc_strengths++;
+        break;
+    case U_TC_OUT:
+        assert(f32(x)==UFO_TC_FOG_OUT && w.tc.current==TC_FOG_IDX && w.tc.target==-1);
+        w.tc.out=1; w.tc.weight=w.tc.strength; w.tc.step=w.tc.strength/f32(x);
+        w.tc_out_end=atomic_load(&millis)+(unsigned)(f32(x)*1000); w.tc_outs++;
+        break;
+    case U_TC_CLEAR:
+        assert(w.tc.current==TC_FOG_IDX && w.tc.target==-1);   // never someone else's
+        w.tc.current=w.tc.target=-1; w.tc.strength=1.0f; w.tc.out=0; w.tc_clears++;
+        break;
     case U_VCLASS: assert(a[1]==guid((int)x).hi); *ret=e->cls; break;
     case U_SIREN: assert(a[1]==guid((int)x).hi && x>=CAR && x<PED); *ret=e->siren; break;
     case U_PHONE_ACTIVE: assert(x==ME && w.phone); *ret=w.phone_open; break;
@@ -1637,6 +1702,7 @@ static void setup(void) {
     w.timeout=w.corrupt=w.miss=w.moves_at_charge=w.site_corrupt=-1;
     w.hour=12;
     w.wx_next=w.wx_forecast=SUNNY;
+    tc_reset();
     w.slow_ms=400;
     // Free roam's light manager: no row in use, room for 4 before the array moves, 3 presets (the
     // second volumetric by itself).
@@ -1736,12 +1802,13 @@ static void validation(void) {
         w.corrupt=i;
         step(CMD_CALL,0);
         if (i>=U_FXL_FIRST) {
-            // An optional handler changed (iteration 8, 9, 10): only its own path off, the PID kept.
+            // An optional handler changed (iteration 8, 9, 10, 12): only its own path off, the PID kept.
             assert(!u.n.rejected && u.n.verified && w.calls[U_PLAYER]);
-            if (i>=U_WX_FIRST) assert(!u.n.wx_ok && u.n.clock_ok && u.n.vl_ok && u.n.fxl_ok && u.n.flush_ok);
-            else if (i==U_CLOCK) assert(!u.n.clock_ok && u.n.vl_ok && u.n.fxl_ok && u.n.flush_ok && u.n.wx_ok);
-            else if (i>=U_VL_FIRST) assert(!u.n.vl_ok && !u.n.flush_ok && u.n.fxl_ok && u.n.clock_ok && u.n.wx_ok);
-            else assert(!u.n.fxl_ok && u.n.vl_ok && u.n.clock_ok && u.n.wx_ok);
+            if (i>=U_TC_FIRST) assert(!u.n.tc_ok && u.n.wx_ok && u.n.clock_ok && u.n.vl_ok && u.n.fxl_ok && u.n.flush_ok);
+            else if (i>=U_WX_FIRST) assert(!u.n.wx_ok && u.n.tc_ok && u.n.clock_ok && u.n.vl_ok && u.n.fxl_ok && u.n.flush_ok);
+            else if (i==U_CLOCK) assert(!u.n.clock_ok && u.n.vl_ok && u.n.fxl_ok && u.n.flush_ok && u.n.wx_ok && u.n.tc_ok);
+            else if (i>=U_VL_FIRST) assert(!u.n.vl_ok && !u.n.flush_ok && u.n.fxl_ok && u.n.clock_ok && u.n.wx_ok && u.n.tc_ok);
+            else assert(!u.n.fxl_ok && u.n.vl_ok && u.n.clock_ok && u.n.wx_ok && u.n.tc_ok);
             continue;
         }
         assert(u.n.rejected && !w.calls[U_PLAYER]);
@@ -1753,12 +1820,20 @@ static void validation(void) {
         w.site_corrupt=id;
         step(CMD_SCAN,0);
         assert(!u.n.rejected && u.n.verified && u.view.can_call && w.site_reads==UFO_HASH_SITES);
-        if (id>=U_WX_FIRST) assert(!u.n.wx_ok && u.n.clock_ok && u.n.vl_ok && u.n.fxl_ok);
-        else if (id==U_CLOCK) assert(!u.n.clock_ok && u.n.vl_ok && u.n.fxl_ok && u.n.wx_ok);
+        if (id>=U_TC_FIRST) assert(!u.n.tc_ok && u.n.wx_ok && u.n.clock_ok && u.n.vl_ok && u.n.fxl_ok);
+        else if (id>=U_WX_FIRST) assert(!u.n.wx_ok && u.n.tc_ok && u.n.clock_ok && u.n.vl_ok && u.n.fxl_ok);
+        else if (id==U_CLOCK) assert(!u.n.clock_ok && u.n.vl_ok && u.n.fxl_ok && u.n.wx_ok && u.n.tc_ok);
         else assert(id>=U_VL_FIRST ? !u.n.vl_ok && u.n.fxl_ok && u.n.clock_ok : !u.n.fxl_ok && u.n.vl_ok && u.n.clock_ok);
     }
     setup(); step(CMD_SCAN,0);
-    assert(u.n.vl_ok && u.n.fxl_ok && u.n.clock_ok && u.n.wx_ok && u.n.flush_ok && w.site_reads==UFO_HASH_SITES);
+    assert(u.n.vl_ok && u.n.fxl_ok && u.n.clock_ok && u.n.wx_ok && u.n.tc_ok && u.n.flush_ok &&
+           w.site_reads==UFO_HASH_SITES);
+    // The timecycle slot's runtime checks (GET's read, CLEAR's writes of UFO_TC_STATE) changed: the
+    // fog off, the weather and everything else kept.
+    for (int c=1;c<=2;c++) {
+        setup(); w.tc_corrupt=c; step(CMD_SCAN,0);
+        assert(!u.n.rejected && u.n.verified && !u.n.tc_ok && u.n.wx_ok && u.n.vl_ok && u.view.can_call);
+    }
     // The managed lights' engine task changed (its prologue, its manager load): the flush off,
     // the managed lights themselves kept.
     for (int c=1;c<=2;c++) {
@@ -2098,7 +2173,9 @@ static void owners(void) {
     // The beams hidden and released and the vortex stopped and removed, each once unpinned.
     assert(!vl_live() && !w.vl_shown && !loops_live() && w.loop_kills==1 && !u.vl_n);
     assert(!w.calls[U_BANK_FREE] && !w.calls[U_RELEASE] && w.e[UFO].gone && present(u.stranded));
-    step(CMD_STOP,0); assert(w.pinned_timeouts==2 && w.calls[U_DELETE]==1);
+    // /stop asks the last owner once to give the sky back (no reaper after it): one more timeout,
+    // then nothing else pinned.
+    step(CMD_STOP,0); assert(w.pinned_timeouts==3 && w.calls[U_DELETE]==1);
     // Loss on an audio cleanup call also short-circuits the remaining queue.
     setup(); w.no_scene=true; step(CMD_CALL,0); reach(SEEK);
     assert(u.sounds[0]>=0 && !u.scene7);
@@ -2955,7 +3032,7 @@ static void stop_now(void) { step(CMD_STOP,0); }
 static void weather(void) {
     setup(); prefs.effect=1; w.hour=13; add_car(0,30,ME);
     capture(sky_sortie);
-    assert(logged("UFO: weather overcast set target=0x19d4f1d9 prev=0x614a1f91 hour=13 in 2.5 s\n"));
+    assert(logged("UFO: weather overcast set target=0x5ebc0df0 prev=0x614a1f91 hour=13 in 2.5 s\n"));
     assert(logged("UFO: weather back to the forecast prev=0x614a1f91 in 3.0 s (try 1)\n"));
     assert(logged("UFO: weather restored prev=0x614a1f91 after "));
     assert(sky() && w.wx_next==SUNNY && w.shots==1 && clean() && !w.wx_nows);
@@ -2978,7 +3055,7 @@ static void weather(void) {
     assert(u.phase==IDLE && u.wx==2 && w.wx_backs==1);
     step(0,100);
     capture(one_sortie);
-    assert(logged("UFO: weather overcast kept target=0x19d4f1d9 prev=0x614a1f91 hour=12 in 2.5 s\n"));
+    assert(logged("UFO: weather overcast kept target=0x5ebc0df0 prev=0x614a1f91 hour=12 in 2.5 s\n"));
     assert(u.wx_saved==SUNNY && w.wx_sets==2);
     capture(sky_settle);
     assert(sky() && w.wx_next==SUNNY && u.wx_saved==SUNNY);
@@ -3015,26 +3092,263 @@ static void weather(void) {
     setup(); prefs.effect=1; add_car(0,30,ME); step(CMD_CALL,0); reach(SEEK);
     w.wx_held=RAINY; w.wx_target=0;
     capture(sortie_rest);
-    assert(logged("UFO: weather changed by the game (held=0x54a69840 target=0x00000000), not restored\n"));
+    assert(logged("UFO: weather changed by the game (held=0x54a69840 target=0x00000000 frozen=0), not restored\n"));
     assert(!w.wx_backs && !u.wx && w.wx_held==RAINY);
+    // Iteration 12 (re-codex-hurricane REPORT.md 8): leaving gives the sky back only while it is
+    // still ours. Ours held but frozen since (H,T,F 1,0,1), or ours held and another transition on
+    // its way (1,2,0): no return asked, the sky left to its new owner.
+    for (int c=0;c<2;c++) {
+        setup(); prefs.effect=1; add_car(0,30,ME); step(CMD_CALL,0); reach(SEEK);
+        for (int i=0;i<40 && w.wx_target;i++) step(0,100);   // our transition landed
+        assert(u.phase!=DEPART && w.wx_held==UFO_WX_DARK && !w.wx_target);
+        if (c) w.wx_frozen=true; else { w.wx_target=RAINY; w.wx_end=UINT32_MAX; w.wx_persist_end=true; }
+        capture(sortie_rest);
+        assert(logged(c ? "UFO: weather changed by the game (held=0x5ebc0df0 target=0x00000000 frozen=1), not restored\n" :
+                          "UFO: weather changed by the game (held=0x5ebc0df0 target=0x54a69840 frozen=0), not restored\n"));
+        assert(!w.wx_backs && !w.wx_nows && !u.wx && w.wx_held==UFO_WX_DARK && w.shots==1);
+    }
+    // Our return asked for (WX_BACK), then a mission's transition took the target before the next
+    // call (0,2,0): the next arrival never counts it as ours, and writes nothing.
+    setup(); prefs.effect=1; add_car(0,30,ME); add_car(1,45,ME);
+    w.no_scene=true; step(CMD_CALL,0); reach(SEEK);
+    step(CMD_ABORT,0);
+    assert(u.wx==2 && w.wx_backs==1);
+    w.wx_held=0; w.wx_target=RAINY; w.wx_end=UINT32_MAX; w.wx_return=false; w.wx_persist_end=true;
+    capture(one_sortie);
+    assert(logged("UFO: weather changed by the game (held=0x00000000 target=0x54a69840 frozen=0), ours dropped\n"));
+    assert(logged("UFO: weather held elsewhere (held=0x00000000 target=0x54a69840 frozen=0), sky left alone\n"));
+    assert(w.wx_sets==1 && w.wx_backs==1 && !w.wx_nows && !u.wx && w.wx_target==RAINY);
+    // A return that never starts, then the sky frozen, or a mission's rain persisted over ours: the
+    // settle drops ours and never puts the old saved type over theirs.
+    for (int c=0;c<2;c++) {
+        setup(); prefs.effect=1; w.wx_stuck=true; add_car(0,30,ME);
+        capture(one_sortie);
+        assert(u.wx==2 && w.wx_backs==1);
+        step(0,7000);   // the reaper sees it never started: asked again
+        assert(u.wx==2 && w.wx_backs==2);
+        w.wx_target=0; w.wx_return=false;   // the snap to ours landed (the return never starts), then:
+        if (c) { w.wx_held=UFO_WX_DARK; w.wx_frozen=true; } else w.wx_held=RAINY;
+        capture(sky_settle);
+        assert(logged(c ? "UFO: weather taken over (held=0x5ebc0df0 target=0x00000000 frozen=1), ours dropped\n" :
+                          "UFO: weather taken over (held=0x54a69840 target=0x00000000 frozen=0), ours dropped\n"));
+        assert(!u.wx && !w.wx_nows && w.wx_backs==2 && w.wx_next!=SUNNY && (c ? w.wx_frozen : w.wx_held==(uint32_t)RAINY));
+    }
+    // Our transition read back as another type (a global key remap): not ours, never claimed or returned.
+    setup(); prefs.effect=1; w.wx_remap=RAINY; add_car(0,30,ME);
+    capture(one_sortie);
+    assert(logged("UFO: weather overcast not taken (target=0x54a69840), sky left alone\n"));
+    capture(sky_settle);
+    assert(!u.wx && w.wx_sets==1 && !w.wx_backs && !w.wx_nows && w.shots==1);
+    // The SET's answer lost (it landed): claimed as asked, so the next attempt finds it ours and the
+    // sky goes back at the end. Never landed (the SET itself refused): the claim finds nothing of
+    // ours at DEPART and writes nothing.
+    setup(); prefs.effect=1; w.wx_drop=4; add_car(0,30,ME);
+    capture(one_sortie);
+    assert(logged("UFO: weather overcast kept target=0x5ebc0df0 prev=0x614a1f91 hour=12 in 2.5 s\n"));
+    capture(sky_settle);
+    assert(logged("UFO: weather restored prev=0x614a1f91") && sky() && w.wx_next==SUNNY && w.wx_backs==1);
+    setup(); prefs.effect=1; w.miss=U_WX_SET; add_car(0,30,ME);
+    capture(one_sortie);
+    assert(logged("UFO: weather changed by the game (held=0x00000000 target=0x00000000 frozen=0), not restored\n"));
+    capture(sky_settle);
+    assert(sky() && !w.wx_sets && !w.wx_backs && w.wx_next==SUNNY && w.shots==1);
     // A return that never starts: asked 3 times, then the saved type at once, persist cleared.
     setup(); prefs.effect=1; w.wx_stuck=true; add_car(0,30,ME);
     capture(one_sortie);
     capture(sky_settle);
     assert(logged("UFO: weather back to the forecast prev=0x614a1f91 in 3.0 s (try 3)\n"));
+    assert(logged("UFO: weather return not started after "));
     assert(logged("UFO: weather put back at once prev=0x614a1f91 (the return never started)\n"));
     assert(w.wx_backs==3 && w.wx_nows==1 && sky() && w.wx_next==SUNNY);
     // The group changed: the sky left alone, the sortie as before.
     setup(); prefs.effect=1; w.corrupt=U_WX_SET; add_car(0,30,ME);
     capture(one_sortie);
     assert(!u.n.wx_ok && !w.wx_sets && !w.wx_queries && sky() && w.shots==1);
+    // Back-to-back recall while WX_BACK is returning: second SET lands in-game, then its answer
+    // is dropped (w.wx_drop=1). Local state must move to WX_ON (not stay WX_BACK, keeping wx_saved)
+    // so DEPART still restores the sky instead of leaving AM_Overcast stuck.
+    setup(); prefs.effect=1; add_car(0,30,ME); add_car(1,45,ME);
+    w.no_scene=true; step(CMD_CALL,0); reach(SEEK);
+    step(CMD_ABORT,0);
+    assert(u.phase==IDLE && u.wx==2 && w.wx_backs==1);
+    step(0,100);
+    w.wx_drop=1;
+    step(CMD_CALL,0); reach(APPROACH);
+    assert(u.wx==1 && u.wx_saved==SUNNY && !w.wx_return);
+    capture(sortie_rest);
+    capture(sky_settle);
+    assert(sky() && w.wx_next==SUNNY && w.wx_backs==2);
     // /stop mid-sortie: the return asked for on the way out; the engine finishes it on its own.
     setup(); add_car(0,30,ME); step(CMD_CALL,0); reach(SEEK);
     capture(stop_now);
     assert(w.wx_backs==1 && !u.wx);
     for (int i=0;i<2;i++) { atomic_fetch_add(&millis,3100); wx_tick(); }
     assert(sky() && w.wx_next==SUNNY);
-    puts("PASS daytime sky: overcastdark (else overcast) in 2.5 s from the arrival at 6-19 h, never at night; back to the forecast in 3 s at DEPART, persist cleared by the engine; back-to-back keeps the saved type; busy return reaped; a held, frozen or changed sky left alone; stuck return put back at once; group off; /stop"); groups++;
+    puts("PASS daytime sky: AM_Overcast (else overcast) in 2.5 s from the arrival at 6-19 h, never at night; back to the forecast in 3 s at DEPART, persist cleared by the engine; back-to-back keeps the saved type; busy return reaped; a held, frozen or changed sky left alone (frozen or foreign target at DEPART, foreign target in WX_BACK, frozen or foreign hold in the settle never overwritten); read-back type checked; lost answer claimed, refused SET writes nothing; stuck return put back at once; group off; /stop"); groups++;
+}
+
+// Iteration 12: the daytime fog (ufo_core.c tc_arrive; MISSION_Mangrove_Fog at 0.20 in the shared
+// timecycle slot). Set with the overcast at 6-19 h in one batch (SET, STRENGTH, GET), faded out in
+// 3 s at DEPART; the engine's fade end leaves the strength at 0.20, put back by the reaper once the
+// slot is free. A busy slot, or one someone else took, is never written.
+static int tc_calls(void) { int n=0; for (int id=U_TC_FIRST;id<=U_TC_LAST;id++) n+=w.calls[id]; return n; }
+static void fog_sortie(void) {
+    step(CMD_CALL,0); reach(APPROACH);
+    assert(u.tc==1 && u.tc_idx==TC_FOG_IDX && w.tc.current==TC_FOG_IDX && w.tc.strength==UFO_TC_FOG_STRENGTH &&
+           w.tc_sets==1 && w.tc_strengths==1 && w.tc_gets==1 && u.tc_saved==1.0f);
+    for (int i=0;i<400 && u.phase!=DEPART;i++) step(0,100);
+    assert(u.phase==DEPART && u.tc==2 && w.tc_outs==1 && w.tc.out==1 && w.tc.current==TC_FOG_IDX);
+    reach(COOLDOWN);
+}
+static void fog_settle(void) { for (int i=0;i<60 && u.tc;i++) step(0,1000); }
+static void fog_full(void) { fog_sortie(); fog_settle(); }
+static void fog_one(void) { one_sortie(); fog_settle(); }
+static void fog_rest(void) { sortie_rest(); fog_settle(); }
+static void fog(void) {
+    setup(); prefs.effect=1; w.hour=13; add_car(0,30,ME);
+    capture(fog_full);
+    assert(logged("UFO: fog set mod=0x995b6359 idx=7 strength=1.00\n"));
+    assert(logged("UFO: fog fading out idx=7 in 3.0 s\n"));
+    assert(logged("UFO: fog restored idx=7 strength=1.00\n"));
+    assert(tc_clean() && w.tc_strengths==2 && !w.tc_clears && w.wx_sets==1 && sky() && w.shots==1 && clean());
+    // 6-19 h only; at 20-5 h no timecycle native runs.
+    static const int hours[]={6,19,20,5,1,23};
+    for (int i=0;i<6;i++) {
+        setup(); prefs.effect=1; w.hour=hours[i]; add_car(0,30,ME);
+        capture(one_sortie);
+        capture(fog_settle);
+        assert(i<2 ? w.tc_sets==1 && w.tc_outs==1 && w.tc_strengths==2 : !tc_calls());
+        assert(tc_clean() && w.shots==1);
+    }
+    // No clock (its group off: maybe night), or the timecycle group off (a prologue, or a read of
+    // UFO_TC_STATE changed): no fog, the overcast and the sortie as before.
+    for (int c=0;c<4;c++) {
+        setup(); prefs.effect=1; add_car(0,30,ME);
+        if (c==0) w.corrupt=U_CLOCK; else if (c==1) w.corrupt=U_TC_SET; else w.tc_corrupt=c-1;
+        capture(one_sortie);
+        capture(fog_settle);
+        assert(!tc_calls() && tc_clean() && w.shots==1 && (c ? !u.n.tc_ok && w.wx_sets==1 : !w.wx_sets));
+    }
+    // A busy slot (another modifier, a transition in, an out running) or an abnormal strength:
+    // skipped, logged once, nothing written; the overcast still set.
+    for (int c=0;c<5;c++) {
+        setup(); prefs.effect=1; add_car(0,30,ME);
+        if (c==0) w.tc.current=TC_OTHER_IDX;
+        else if (c==1) w.tc.target=TC_OTHER_IDX;
+        else if (c==2) { w.tc.out=1; w.tc_out_end=UINT32_MAX; }
+        else w.tc.strength=c==3 ? 1.5f : NAN;
+        UfoTc before=w.tc;
+        capture(fog_one);
+        assert(logged("UFO: fog skipped (slot busy current="));
+        assert(!tc_calls() && !u.tc && !memcmp(&w.tc,&before,sizeof before) && w.wx_sets==1 && w.shots==1);
+    }
+    // A free slot at a strength other than 1: saved and put back as found.
+    setup(); prefs.effect=1; add_car(0,30,ME); w.tc.strength=0.5f;
+    capture(fog_one);
+    assert(logged("UFO: fog restored idx=7 strength=0.50\n") && w.tc.strength==0.5f && w.tc.current==-1 && !u.tc);
+    // Taken over while on (a mission's SET over ours) or while fading (its SET, or its transition in):
+    // ours given up, never faded, cleared or re-strengthened.
+    for (int c=0;c<3;c++) {
+        setup(); prefs.effect=1; add_car(0,30,ME); step(CMD_CALL,0); reach(SEEK);
+        if (c==0) w.tc.current=TC_OTHER_IDX;
+        else {
+            for (int i=0;i<400 && u.phase!=DEPART;i++) step(0,100);
+            assert(u.tc==2 && w.tc.out==1);
+            if (c==1) w.tc=(UfoTc){.current=TC_OTHER_IDX,.strength=1.0f,.target=-1};   // their CLEAR, SET
+            else w.tc.target=TC_OTHER_IDX;
+        }
+        UfoTc theirs=w.tc;
+        capture(fog_rest);
+        assert(logged(c ? "UFO: fog taken over (current=" : "UFO: fog not ours any more (current=3 target=-1 out=0 strength=1.00 idx=7), left alone\n"));
+        assert(!u.tc && w.tc_outs==(c ? 1 : 0) && !w.tc_clears && w.tc_strengths==1);
+        assert(!memcmp(&w.tc,&theirs,sizeof theirs));
+    }
+    // Back-to-back: recalled (ours fading), called again at once: ours kept (the fade cut by CLEAR,
+    // SET keeps the out flag), the saved strength still the player's; restored once at the end.
+    setup(); prefs.effect=1; add_car(0,30,ME); add_car(1,45,ME);
+    w.no_scene=true; step(CMD_CALL,0); reach(SEEK);
+    step(CMD_ABORT,0);
+    assert(u.phase==IDLE && u.tc==2 && w.tc_outs==1 && w.tc.out==1);
+    step(0,100);
+    capture(one_sortie);
+    assert(logged("UFO: fog kept mod=0x995b6359 idx=7 strength=1.00\n"));
+    assert(w.tc_clears==1 && w.tc_sets==2 && u.tc_saved==1.0f);
+    capture(fog_settle);
+    assert(tc_clean() && w.tc_outs==2);
+    // The same after the fade finished (strength left at 0.20) but before the reaper put it back:
+    // the slot is free, yet the saved strength stays 1, never our 0.20.
+    setup(); prefs.effect=1; add_car(0,30,ME); add_car(1,45,ME);
+    w.no_scene=true; step(CMD_CALL,0); reach(SEEK);
+    step(CMD_ABORT,0);
+    step(0,2100);   // the reaper at 2 s: the fade under way, next look at 4 s
+    assert(u.tc==2 && w.tc.out==1);
+    atomic_fetch_add(&millis,1000); tc_tick();
+    assert(u.tc==2 && w.tc.current==-1 && !w.tc.out && w.tc.strength==UFO_TC_FOG_STRENGTH);
+    capture(one_sortie);
+    assert(logged("UFO: fog kept mod=0x995b6359 idx=7 strength=1.00\n") && u.tc_saved==1.0f && !w.tc_clears);
+    capture(fog_settle);
+    assert(tc_clean());
+    // /stop while on, or while fading: cleared at once if still ours (no reaper after it), the
+    // strength back to the saved one; taken over: nothing written.
+    for (int c=0;c<3;c++) {
+        setup(); add_car(0,30,ME); step(CMD_CALL,0); reach(SEEK);
+        if (c==1) { w.no_scene=true; step(CMD_ABORT,0); assert(u.tc==2); w.no_scene=false; }
+        if (c==2) w.tc.current=TC_OTHER_IDX;
+        capture(stop_now);
+        assert(!u.tc);
+        if (c<2) assert(logged("UFO: fog cleared idx=7 strength=1.00 (stop)\n") && tc_clean() && w.tc_clears==1);
+        else assert(!w.tc_clears && !w.tc_outs && w.tc_strengths==1 && w.tc.current==TC_OTHER_IDX);
+    }
+    // The fade asked for but never running (out cleared under us, ours still in place): cleared
+    // after 6 s, the strength put back.
+    setup(); prefs.effect=1; add_car(0,30,ME); step(CMD_CALL,0);
+    for (int i=0;i<400 && u.phase!=DEPART;i++) step(0,100);
+    w.tc.out=0;
+    capture(fog_rest);
+    assert(logged("UFO: fog cleared idx=7 strength=1.00 (the fade never ran)\n") && tc_clean() && w.tc_clears==1);
+    // The fade-out busy at DEPART and teardown (phoned's queue full): kept for the reaper, which
+    // fades it once the queue drains, then puts the strength back.
+    setup(); w.no_scene=true; add_car(0,30,ME); step(CMD_CALL,0); reach(SEEK);
+    w.miss=U_TC_OUT;
+    capture(abort_now);
+    assert(logged("UFO: fog kept for the reaper") && u.tc==1 && !w.tc_outs);
+    w.miss=-1;
+    capture(fog_settle);
+    assert(logged("UFO: fog fading out idx=7") && logged("UFO: fog restored idx=7 strength=1.00\n") && tc_clean());
+    // Mangrove fog not in this game's table: current stays -1, our strength undone at once.
+    setup(); prefs.effect=1; w.tc_no_fog=true; add_car(0,30,ME);
+    capture(one_sortie);
+    assert(logged("UFO: fog unavailable (modifier 0x995b6359 not in the table)\n"));
+    assert(tc_clean() && w.tc_strengths==2 && !w.tc_outs && w.shots==1);
+    // The arrival's batch without an answer when index is NOT yet known: never blindly adopt an
+    // arbitrary foreign modifier just because its strength happens to equal 0.20.
+    setup(); prefs.effect=1; add_car(0,30,ME); w.miss=U_TC_SET;
+    step(CMD_CALL,0); reach(APPROACH);
+    assert(u.tc==0 && u.tc_idx==-1);
+    w.miss=-1;
+    w.tc=(UfoTc){.current=TC_OTHER_IDX,.strength=UFO_TC_FOG_STRENGTH,.target=-1};
+    UfoTc foreign=w.tc;
+    capture(fog_rest);
+    assert(!u.tc && !w.tc_outs && !w.tc_clears && !memcmp(&w.tc,&foreign,sizeof foreign));
+    // Back-to-back sortie when index WAS already verified on sortie 1, and sortie 2's batch loses
+    // its GET answer after SET and STRENGTH ran: keeps verified tc_idx and cleanly fades/restores.
+    setup(); prefs.effect=1; add_car(0,30,ME); add_car(1,45,ME);
+    w.no_scene=true; step(CMD_CALL,0); reach(SEEK);
+    assert(u.tc==1 && u.tc_idx==TC_FOG_IDX);
+    step(CMD_ABORT,0);
+    assert(u.phase==IDLE && u.tc==2);
+    step(0,100);
+    w.miss=U_TC_GET;
+    step(CMD_CALL,0); reach(APPROACH);
+    assert(u.tc==1 && u.tc_idx==TC_FOG_IDX && w.tc.current==TC_FOG_IDX);
+    w.miss=-1;
+    capture(fog_rest);
+    assert(logged("UFO: fog fading out idx=7 in 3.0 s\n") && tc_clean());
+    // The slot unreadable: skipped, nothing written.
+    setup(); prefs.effect=1; w.tc_unreadable=true; add_car(0,30,ME);
+    capture(one_sortie);
+    assert(logged("UFO: fog skipped (slot unreadable)\n") && !tc_calls() && !u.tc && w.shots==1);
+    puts("PASS daytime fog: Mangrove fog 0.20 with the overcast at 6-19 h (one batch, index read back), never at night, without a clock or with the group off; busy slot or odd strength skipped; strength saved and put back; taken over on or fading: never faded, cleared or re-strengthened; back-to-back (fading, or faded) keeps the saved strength; /stop clears ours only; a fade that never ran cleared; busy fade reaped; missing modifier undone; lost answer adopted; unreadable slot"); groups++;
 }
 
 // The hum (PID 178: "飞船飞走了，飞船嗡嗡声还在播"). It stops as the ship leaves (DEPART). A stop that
@@ -3383,9 +3697,9 @@ int main(int argc, char **argv) {
     stale_guards(); owners(); pending_abort(); traffic(); scenes(); onfoot(); autocall(); phone();
     clear_mode(); orphans(); alien(); paused(); effects(); helis(); holds(); pages(); clipping();
     beam_math(); vlights(); ptfx(); ui();
-    exposure(); bolt_guard(); sound_reaper(); weather(); carrier();
-    assert(groups==34);
-    printf("UFO desktop tests: %d/%d groups passed\n",groups,34);
+    exposure(); bolt_guard(); sound_reaper(); weather(); fog(); carrier();
+    assert(groups==35);
+    printf("UFO desktop tests: %d/%d groups passed\n",groups,35);
     return 0;
 }
 

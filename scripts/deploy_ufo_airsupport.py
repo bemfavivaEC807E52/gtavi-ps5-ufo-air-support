@@ -29,7 +29,7 @@ APP_BIN, APP_META, ICON = APP + "/app.elf", APP + "/app.json", APP + "/icon.bc7"
 PARTS = {APP_BIN: "ufoairsupport.elf", APP_META: "app.json", ICON: "icon.bc7"}
 LOG, INSTALL_LOG, OWNER, STOP = (APP + "/" + name for name in
                                  ("ufoairsupport.log", "install.log", "owner", "stop"))
-NAME, VERSION = "UFO 空援", "1.0.2"
+NAME, VERSION = "UFO 空援", "1.0.3"
 
 
 def sha(data: bytes) -> str:

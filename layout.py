@@ -55,7 +55,7 @@ _phonekit_app.open = _utf8_open   # (a module global: phonekit.app's own open() 
 
 ICON = os.path.join(HERE, 'icon.png')   # scripts/make_icon.py
 
-app = App(name='UFO 空援', slug='ufoairsupport', glyph='APP_ICON_AI_ASSISTANT_SMALL', icon=ICON, version='1.0.2',
+app = App(name='UFO 空援', slug='ufoairsupport', glyph='APP_ICON_AI_ASSISTANT_SMALL', icon=ICON, version='1.0.3',
           game='01.002.001', close_on_exit=False, author='bemfavivaEC807E52',
           description='仅限室外：一键呼叫 UFO 空中支援，真体积红光束、天雷与反重力清除追捕警车、直升机与敌对目标',
           depiction='在露天室外打开 iFruit 的 UFO 空援，按 × 即可呼叫并自动收起手机。\n'

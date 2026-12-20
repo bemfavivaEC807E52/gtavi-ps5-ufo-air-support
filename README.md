@@ -6,14 +6,15 @@ Native iFruit phone app for GTA VI on PS5 (`PPSA38500 v01.002.001`), built on [F
 
 Open **UFO 空援** on your in-game iFruit phone outdoors and press Cross to call a private UFO overhead. Pick from 5 effect styles — native volumetric red lasers, lightning, anti-gravity lift, double purge, or Story Beam — to clear pursuing police vehicles, helicopters, and hostile NPCs while protecting the player, partner, personal vehicles, and mission entities (12 m vehicle / 4 m foot safety radius).
 
-露天室外打开手机「UFO 空援」，按 × 呼叫飞碟；支持 5 种特效模式（原生体积激光、天雷、反重力、双满贯、剧情光束）与白天自动阴天，清除周边追捕警车、直升机与敌对目标，始终保护主角、同伴、个人座驾与任务目标（车辆 12 米 / 徒步 4 米安全距离）。
+露天室外打开手机「UFO 空援」，按 × 呼叫飞碟；支持 5 种特效模式（原生体积激光、天雷、反重力、双满贯、剧情光束）与白天自动阴天薄雾，清除周边追捕警车、直升机与敌对目标，始终保护主角、同伴、个人座驾与任务目标（车辆 12 米 / 徒步 4 米安全距离）。
 
 ## Features
 
 - **In-Game iFruit Phone App (`UFO 空援`)**: Runs in the background after you put the phone away; automatically closes the phone on call acceptance unless busy. Sorties run until the area stays clear, the sortie reaches its limit (5-minute cap for Clear All, up to 4 volleys in Demo mode), or you reopen the app to recall the saucer.
 - **Native RAGE 9 Volumetric Lasers & Alien VFX**: Fires up to 8 simultaneous managed volumetric spotlights with a bright capsule core on the primary target, paired with an under-hull crackling energy vortex (`portal_lightning`), mode-matched audio, and ground/airborne impact bursts.
 - **5 Selectable Effect Modes**: Switch in Settings between *Random (随机)* (picks among the three non-story styles each wave), *Laser & Lightning (激光天雷)*, *Anti-Gravity (反重力)* (no lasers or vortex), *Double Purge (双满贯)*, and *Story Beam (剧情光束)*.
-- **Daytime Overcast Atmosphere**: During daytime (`06:00–19:59`), smoothly transitions into `overcastdark` (falling back to `overcast`) so hull glow and volumetric beams stand out in daylight, then transitions back to the forecast on departure. Night skies are untouched, weather changes are skipped when another system owns or freezes the sky, and `overcastdark` may include light rain.
+- **Daytime Dark Overcast & Mist Atmosphere**: During daytime (`06:00–19:59`), smoothly transitions into `AM_Overcast` (dry thick overcast clouds, falling back to `overcast`) paired with `W_MOD_atmos_midLowPressure` (strong sky absorption + light mist, zero rain/wind debris) so hull glow and volumetric beams stand out in daylight; on departure the weather returns to the forecast and the modifier fades out in 3 s with strength restored. Night skies are untouched, and weather/timecycle changes are skipped (never overwritten) when another system owns or freezes the sky or holds the modifier slot.
+- **Rain-Proof Hull Lights**: The saucer is `prop_am_light_ufo_01a` lit with its base 57-light set (including the 200 m blue downlight); unlike the story proxy, none of its lights are dimmed by rain wetness.
 - **Full-Spectrum Threat Tracking**: Locks up to 16 targets per volley within 60 / 80 / 100 m — pursuing police vehicles, flying police helicopters, abandoned cop cars, and actively hostile NPCs on foot (including Stash House / stronghold gunmen actively in combat).
 - **Anti-Clipping Flight & Safety Rules**: Probes rooftops and skyscrapers below the hull to clear tall buildings. Never targets the player, partner, personal/current vehicle, mission entities, or non-hostile civilians. Vehicle targets keep at least 12 m horizontal separation from protected entities; foot targets keep at least 4 m separation from the player and partner.
 
@@ -63,10 +64,10 @@ python scripts/rollback_ufo_airsupport.py --manifest "<backup_dir>\manifest.json
 
 ## Technical Highlights & Safety
 
-- **Zero `eboot.bin` Hooks**: Installs no code hooks or patches into GTA VI's executable. All **117 native handlers** (including 25 optional handlers) run through FruitBasket's `phone_native()` bridge and an execute-only VM thunk (`src/ufo_vmthunk.S`, zero RIP-relative data references), with runtime first-16-byte + embedded hash verification on optional feature groups.
+- **Zero `eboot.bin` Hooks**: Installs no code hooks or patches into GTA VI's executable. All **122 native handlers** (including 30 optional handlers) run through FruitBasket's `phone_native()` bridge and an execute-only VM thunk (`src/ufo_vmthunk.S`, zero RIP-relative data references), with runtime first-16-byte + embedded hash verification on optional feature groups.
 - **4 KiB Page-Split Memory Safety**: Splits all cross-process game memory reads/writes on 4 KiB page boundaries to avoid the PS5 Payload SDK `crt1.o` page-crossing copy overrun bug.
 - **No Direct Save or Mission-Progression Calls**: Never invokes story mission progression, challenge scoring, clock writes, relationship changes, or save routines.
-- **Reaper Cleanup**: Stranded saucer entities, lifted vehicles, managed lights, looped PTFX, looping hover audio, and daytime weather overrides are tracked and retried automatically if a transient queue stall occurs during departure or teardown.
+- **Reaper Cleanup**: Stranded saucer entities, lifted vehicles, managed lights, looped PTFX, looping hover audio, daytime weather overrides, and the daytime fog modifier are tracked and retried automatically if a transient queue stall occurs during departure or teardown.
 - **Photo Mode Respect**: Detects active Photo Mode or existing managed lights and skips managed volumetric beams without disturbing user lights.
 - **Coexistence**: Designed for FruitBasket v0.3.3 alongside common GTA VI PS5 payloads (do not mix older FruitBasket `<= 0.2.5` hosts that hook `PLAYER_PED_ID`).
 

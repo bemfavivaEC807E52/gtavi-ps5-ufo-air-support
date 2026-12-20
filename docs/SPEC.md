@@ -1,4 +1,4 @@
-# GTA VI PS5 `ufo-airsupport` Explicit Specification (v1.0.2)
+# GTA VI PS5 `ufo-airsupport` Explicit Specification (v1.0.3)
 
 ## 1. Objective & Scope
 Build a native GTA VI in-game **iFruit Phone App** (`UFO 空援`, slug `ufoairsupport`) for **PS5 `PPSA38500 v01.002.001`** built on the open-source **FruitBasket SDK v0.3.3 (GPL-3.0)** (`https://github.com/hadobedo/FruitBasket`).
@@ -27,7 +27,7 @@ Both `layout.py` (owned by `seat-arch`) and `src/app.c` / `src/ufo_core.*` (owne
 ### 3.1 App Identity
 - `name`: `"UFO 空援"` (10 UTF-8 bytes, <= 47 byte limit)
 - `slug`: `"ufoairsupport"` (`[a-z0-9_]`, 13 chars <= 23)
-- `version`: `"1.0.2"`
+- `version`: `"1.0.3"`
 - `game`: `"01.002.001"`
 - `glyph`: `"APP_ICON_AI_ASSISTANT_SMALL"` (fallback while custom `icon.bc7` loads)
 - `icon`: `icon.png` (256x256 custom UFO/orbital lock artwork -> `icon.bc7`)
@@ -110,9 +110,46 @@ Opening the app (`PHONE_EV_SHOWN`) shows page `0` with the call button focused (
      - `(wanted_level > 0 && _IS_PED_A_COP(ped))` OR `IS_PED_IN_COMBAT(ped, player_ped)` OR (partner valid && `IS_PED_IN_COMBAT(ped, partner_ped)`).
    - Rank qualified targets by immediate threat (actively in combat > pursuing cop) then closest safe distance.
 5. **UFO Execution Engine (Route C Hybrid + Procedural Fallback)**:
-   - Request model `0x760AD746` (`ufo_ship_mission_proxy`), poll `HAS_MODEL_LOADED` (timeout 5 s), spawn private UFO object via `CREATE_OBJECT_NO_OFFSET` above player `(px, py, pz + 38.0f)`.
+   - Request model `0xB724BA3B` (`prop_am_light_ufo_01a`, 64-bit key `0x0FE0916FD0A26A71`; until iteration 11 `0x760AD746` `ufo_ship_mission_proxy`), poll `HAS_MODEL_LOADED` (timeout 5 s), spawn private UFO object via `CREATE_OBJECT_NO_OFFSET` above player `(px, py, pz + 38.0f)`.
    - Attempt Scene 7 (`0xB07131C5`) creation + `Load` + `SetOrigin` (rigid transform Δ mapping `B7 (-2657.3, -4151.2, 2.8)` to player anchor `(px, py, pz)`) + `SetEntity("ufo" 0x18EAD869, ufo_obj)` + `SetString(s_trigger 0x4BAE1903, action 0xFA84C3FC)` + `Start`. Verify UFO world coordinates actually moved near player (not stuck near base `(-2657, -4151)`); if Scene 7 relocation fails or doesn't move near anchor, abort Scene 7 and switch smoothly to **Procedural Hover Fallback** (`SET_ENTITY_COORDS` + `SET_ENTITY_ROTATION` smooth descent -> slow overhead hover/orbit -> ascent, preserving the prop's 57 built-in lights).
-   - **Iteration 11 (current):** as iteration 10, plus:
+   - **Iteration 12 (current):** as iteration 11, plus (Scheme 1: `re-codex-hurricane` REPORT.md 4-8, re-opus-12 `verify12.txt`):
+     - **The saucer is `prop_am_light_ufo_01a`, lit with its base light set.**
+       - **Why.** In heavy rain (PID 222, `AM_Hurricane`, 21:07) the whole ship went dark but its grey hull. Each of the proxy's 57 lights carries the extra flag `A+1F4` bit 2 (`S+F0 & 4`), and the light paths multiply such a light by the timecycle's `light_override_tc_synced_intensity` (`G00E25FE7`, `G061C484D`, `G00357DBA`, `G063C05BA`; evaluated at `0DB99A58`). `MODULE_FireControl_Wetness` (common.rpf, auto-applied) takes it from 1 to 0 as `temporal_wetness` goes from 0 to 1. `_SET_ENTITY_LIGHTS` and the power rewrite cannot undo a 0 factor.
+       - **The model.** `prop_am_light_ufo_01a` (`UFO_MODEL32 0xB724BA3B`, `UFO_MODEL64 0x0FE0916FD0A26A71`, leading zero kept) has the same 57 records with that bit clear (0/57). Its base set and the proxy's base set differ only in that flag and the light hash. All call sites use the two constants: REQUEST/LOADED/RELEASE, STREAM/STREAMED/UNSTREAM, `OP_SPAWN` and its result check, and `adopt_ship` (`U_CLOSEST`, `U_OWNED`, `U_EXISTS`, `U_MODEL`, 8 m). No `0x760AD746` or `0x1A467930F5EBCBA0` is left in `src/` or `tests/`. Scenes 7 and 16 bind the ship by GUID, so their fallbacks are unchanged.
+       - **The light set.** The model's sets are `77A8F225` (6 lights), `7A2508D1` (48, power 0) and `A8E6A681` (57, blue downlight 60 m), plus the base set (57, blue downlight 200 m). `UFO_LIGHT_BASE` is `0x9D07EF94`, the proxy's 57-light set, which is absent here. `G063B5550` stores the hash at `+4C` and returns early when it is already there (or is 0, as on a fresh entity). `G063B93DB` then walks the sets 0x18 apart, and a miss jumps to `G063B5A9F`, the base extension (`G0C14F9AC`). Asked once in `await_ship`'s batch (group, lights on, power, show, FX requests); `hover()` still only rewrites the power.
+     - **The daytime sky is `AM_Overcast` (`0x5EBC0DF0`).** It is `CLOUDSCAPE_THICKLAYER` with `W_MOD_atmos_Clear` and `W_MOD_precip_0`: dry, thick overcast. Legacy `overcast` (`0xBB898D2D`, an alias of `AM_Overcast`) is the fallback. `overcastdark` was an alias of `AM_Mixed_Heavy`, which left a blue sky. The hours stay 06:00-19:59; night and an unknown clock are never touched.
+     - **Weather ownership (REPORT.md 8).** Every path that may write first reads held, target and frozen in one round trip (`wx_query`, with next on arrival), and writes nothing if that read fails.
+       - **Arrival.** A previous claim still counts only if the sky is not frozen, held is ours or none, and target is ours, none, or (in `WX_BACK`) the saved forecast type. The read-back target must be `AM_Overcast` or `overcast`; any other type is never claimed (`UFO: weather overcast not taken`). A SET without an answer is claimed as asked, so the retry, DEPART, teardown or the reaper reads the sky before writing.
+       - **Leave.** `U_WX_BACK` is sent only if the sky is not frozen, held and target are each ours or none, and at least one is ours. Otherwise the sky is dropped without a write.
+       - **Settle.** A frozen sky, a foreign hold, or a target that is neither ours nor the saved type means `taken over ... ours dropped`, with no write. Both empty means `restored`. A return that never started (ours held, nothing on its way, not frozen, 6 s) logs `retry` and is asked again; after 3 tries the saved type is applied at once, only under that same check.
+     - **Daytime dark low-pressure atmosphere & mist: `W_MOD_atmos_midLowPressure` (`0x995B6359`, strength `1.00`), in the shared timecycle modifier slot.** Overrides `AM_Overcast`'s `W_MOD_atmos_Clear` (`localApplyIndex=21 > 20`) with `sky_new_mie_absorption_intensity=14.0`, `local_atmosphere_cloud_cirrostratus_density=1.0`, `local_atmosphere_fog_density=0.0003`, and `local_atmosphere_fog_diffusion_intensity_scale=0.10` for dark dry overcast + mist with zero rain/wind debris.
+       - **The natives** (optional group `n->tc_ok`, `U_TC_FIRST..U_TC_LAST`). A change to any of them turns off only the fog. All five run under the lock `0E6B6F10`:
+
+         | Native | VA | Hash | Use |
+         |---|---|---|---|
+         | `U_TC_GET` (`GET_TIMECYCLE_MODIFIER_INDEX`) | `06F85DF0` | `6C1D4C2C58FAC6BD` | 0 in, 1 out: current, sign-extended |
+         | `U_TC_SET` | `06F87970` | `DF6B189FEBC2F881` | the key's low 32 bits; an unknown key gives index -1 |
+         | `U_TC_STRENGTH` | `06F88150` | `3AB3C0C80248B363` | f32, unclamped |
+         | `U_TC_OUT` (`SET_TRANSITION_OUT_OF_TIMECYCLE_MODIFIER`) | `06F8B680` | `DF26AA2B44938F80` | f32 seconds: out = 1, weight = strength, step = strength / s |
+         | `U_TC_CLEAR` | `06F84040` | `29CB6E04F1C0B50D` | no argument: current = target = -1, strength 1.0, out 0 |
+       - **The slot** (VA `0DB9C344`, RVA `0D79C344`): `+00` current (i32), `+04` strength (f32), `+08` target (i32), `+0C` weight, `+10` step, `+14` out (u8); see `UfoTc`. It is read directly (`tc_read`). That read is verified at run time: GET `+0x1F` must read `+00`, and CLEAR `+0x1B..+0x4A` must write `+00`/`+04` (one qword), `+08` and `+14`. Any mismatch logs `timecycle slot reads ... changed`, and there is no fog. The updater looks at target first (`G00A70B10`). A running out counts down (`G00A732D4`). At its end (`G00A732FD..330E`) it clears out, weight and current, and **leaves the strength**.
+       - **Apply** (`tc_arrive`, with `wx_arrive`, 06:00-19:59 with a known clock).
+         - **Fresh.** The slot must be free (current = target = -1, out = 0) with a finite strength in [0, 1]; that strength is saved.
+         - **Back-to-back.** Our own fog (our index, no target) is kept, and so is the saved strength. This holds even when our fade has ended and left 0.20, before the reaper put the saved strength back.
+         - **The batch.** One batch: [`CLEAR` if our fade is running, since SET keeps out] `SET(0x995B6359)`, `STRENGTH(1.00)`, `GET`. An index below 0 means the modifier is missing; the saved strength is written back at once. No answer claims `TC_ON` only when `u->tc_idx` was already verified in this game process; otherwise `TC_OFF` is kept so an unrelated modifier is never adopted.
+         - **Busy, odd or unreadable.** Skipped, logged once (`UFO: fog skipped (slot busy ...)` / `(slot unreadable)`); the overcast goes on.
+       - **Leave** (`tc_leave`: DEPART, else teardown, else the reaper). Ours (our index, target -1) gets `OUT(3.0)` (`UFO: fog fading out`). Anything else is given up, never faded or cleared.
+       - **Settle** (`tc_settle`, from the reaper).
+         - **The slot is free.** The saved strength goes back in one call (`UFO: fog restored`).
+         - **Not ours.** Given up; nothing is written.
+         - **Still ours with no fade running after 6 s.** `CLEAR` and the saved strength.
+       - **Quit** (`/stop`, a game event): ours is cleared at once (`CLEAR`, strength), because a finished fade would leave its strength and no reaper follows. Outside a sortie this goes through the last owner (no full re-pin). A process change resets `u->tc` with `u->wx`.
+     - **Tests.** 35 desktop groups.
+       - **`weather`** adds the 3 counterexamples of REPORT.md 8: a frozen sky or a foreign target at DEPART, a foreign target in `WX_BACK`, and a frozen sky or foreign hold in the settle, none overwritten. It also covers a remapped read-back, a lost SET answer and a refused SET.
+       - **`fog`** covers the hours, no clock, the group off (prologue or slot checks), a busy slot or odd strength, a non-1 strength put back, a takeover while on or fading (never faded, cleared or re-strengthened), back-to-back while fading or after the fade, `/stop` on, fading and taken over, a fade that never ran, a busy fade reaped, a missing modifier, a lost answer adopted, and an unreadable slot.
+     - **Preserved.** The iteration 11 carrier move and the stash-house active-combatant fix. Version bumped to 1.0.3.
+     - **Totals.** 122 handlers (30 optional), 30 hash sites, 2 runtime-checked task blocks plus the 2 timecycle slot reads. See `docs/NATIVES_VERIFIED.md` "第十二轮".
+   - **Iteration 11:** as iteration 10, plus:
      - **The beams follow the player across the map: the managed lights' carrier is moved (`OP_VL_MOVE`).**
        - **Why.** PID 222, 22:48-22:53, at a stash house kilometres from downtown: the active-combatant fix already in this tree worked (`threats=7` at 22:48:29, `hits=7` at 22:48:34), but the user saw no laser beam ("激光束怎么没了"). Every bolt and purge volley still logged `vlights=9 dirty_ok=9 s_vol=9` and `flags 0x2004000->0x2005000`, so the source lights were rebuilt and patched. Yet every manager line (21:26:58, 22:03:00, 22:49:57, 22:53:08) showed `carrier=0x100ad1`, the carrier made by the session's first light at 20:43-20:45 downtown. Iteration 9 had named this risk.
        - **What the engine does** (`G06785190`, VA `06B85190`).
@@ -287,7 +324,7 @@ Opening the app (`PHONE_EV_SHOWN`) shows page `0` with the call button focused (
      - Wait for laser charge / `IsInSection(0x7DEF5749)` (with bounded timeout fallback).
      - Re-verify target still exists, still hostile, and STILL `>= 12.0 m` from player/partner/personal vehicle.
      - If `live_strike == 1`: invoke `EXPLODE_VEHICLE(target_veh, 1, 0, 0, 0)` (verified PS5 `0x06D92A70 + 0x400000 = 0x07192A70`), record target GUID as struck. If `live_strike == 0`: log dry-run hit without explosion.
-   - Clean departure & teardown (idempotent, runs on normal completion, abort, player death, `PHONE_EV_GAME`, and `app_stop()`): abort Scene 16 & Scene 7, `ClearAllScriptCallbacks(1,1,1)` on private scenes only, stop private sounds, `DELETE_OBJECT(ufo_obj)`, `SET_MODEL_AS_NO_LONGER_NEEDED(0x760AD746)`, enter 15 s cooldown (0 s on manual abort).
+   - Clean departure & teardown (idempotent, runs on normal completion, abort, player death, `PHONE_EV_GAME`, and `app_stop()`): abort Scene 16 & Scene 7, `ClearAllScriptCallbacks(1,1,1)` on private scenes only, stop private sounds, `DELETE_OBJECT(ufo_obj)`, `SET_MODEL_AS_NO_LONGER_NEEDED(0xB724BA3B)`, enter 15 s cooldown (0 s on manual abort).
 6. **Build, Desktop Verification, Deploy & Rollback**:
    - `build.sh` / `build.ps1` using MSYS2 clang (host tests) + `prospero-clang` (`PS5_PAYLOAD_SDK` env override) + FruitBasket SDK (`FRUITBASKET_SDK` env override) to produce:
      - `build/ufoairsupport.elf` (app payload)
