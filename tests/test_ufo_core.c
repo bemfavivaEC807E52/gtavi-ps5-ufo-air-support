@@ -2552,16 +2552,18 @@ static void ui(void) {
     desktop_event(EV_UFO_SETTINGS); desktop_advance(1); assert(screen->page==PAGE_SETTINGS);
     desktop_event(EV_UFO_MODE); desktop_event(EV_UFO_TOAST); desktop_event(EV_UFO_AUTO);
     const char *reverse[]={"60 米","100 米","80 米"};
-    assert(!strcmp(screen->texts[TXT_RADIUS],"80 米"));
+    const int rev_r[]={0,2,1};
+    assert(!strcmp(screen->texts[TXT_RADIUS],"80 米") && screen->ints[INT_RANGE_PACK]==1*3+0);
     for (int i=0;i<3;i++) {
         desktop_event(PHONE_EV_LEFT|EV_UFO_RADIUS);
-        assert(!strcmp(screen->texts[TXT_RADIUS],reverse[i]));
+        assert(!strcmp(screen->texts[TXT_RADIUS],reverse[i]) && screen->ints[INT_RANGE_PACK]==rev_r[i]*3+0);
     }
     desktop_event(EV_UFO_RADIUS);
     // 齐射波次: 清完再走 -> 4 波 -> 8 波 -> 清完再走, Left back.
     const char *cycle[]={"4 波","8 波","清完再走"}, *back[]={"8 波","4 波"};
-    for (int i=0;i<3;i++) { desktop_event(EV_UFO_ROUNDS); assert(!strcmp(screen->texts[TXT_ROUNDS],cycle[i])); }
-    for (int i=0;i<2;i++) { desktop_event(PHONE_EV_LEFT|EV_UFO_ROUNDS); assert(!strcmp(screen->texts[TXT_ROUNDS],back[i])); }
+    const int cyc_w[]={1,2,0}, back_w[]={2,1};
+    for (int i=0;i<3;i++) { desktop_event(EV_UFO_ROUNDS); assert(!strcmp(screen->texts[TXT_ROUNDS],cycle[i]) && screen->ints[INT_RANGE_PACK]==2*3+cyc_w[i]); }
+    for (int i=0;i<2;i++) { desktop_event(PHONE_EV_LEFT|EV_UFO_ROUNDS); assert(!strcmp(screen->texts[TXT_ROUNDS],back[i]) && screen->ints[INT_RANGE_PACK]==2*3+back_w[i]); }
     // 特效模式 (INT_EFFECT, layout.py shows its label): 随机 -> 激光天雷 -> 反重力 -> 双满贯 ->
     // 剧情光束 -> 随机, Left back.
     assert(!screen->ints[INT_EFFECT]);

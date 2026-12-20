@@ -55,7 +55,7 @@ _phonekit_app.open = _utf8_open   # (a module global: phonekit.app's own open() 
 
 ICON = os.path.join(HERE, 'icon.png')   # scripts/make_icon.py
 
-app = App(name='UFO 空援', slug='ufoairsupport', glyph='APP_ICON_AI_ASSISTANT_SMALL', icon=ICON, version='1.0.1',
+app = App(name='UFO 空援', slug='ufoairsupport', glyph='APP_ICON_AI_ASSISTANT_SMALL', icon=ICON, version='1.0.2',
           game='01.002.001', close_on_exit=False, author='bemfavivaEC807E52',
           description='仅限室外：一键呼叫 UFO 空中支援，真体积红光束、天雷与反重力清除追捕警车、直升机与敌对目标',
           depiction='在露天室外打开 iFruit 的 UFO 空援，按 × 即可呼叫并自动收起手机。\n'
@@ -63,7 +63,7 @@ app = App(name='UFO 空援', slug='ufoairsupport', glyph='APP_ICON_AI_ASSISTANT_
                     '采用 GTA VI 原生 RAGE 9 体积激光束、胶囊亮芯、船腹电弧漩涡与白天自动阴天压迫氛围，'
                     '每波锁定最多 16 个敌对目标（含空中警用直升机与徒步敌人）。\n'
                     '主角、同伴、个人座驾与任务目标始终受保护，车辆目标保持 12 米水平安全距离，徒步目标保持 4 米安全距离。',
-          changes='原生 RAGE 9 体积激光与胶囊亮芯、船腹电弧漩涡、5 种特效模式、白天降临自动阴天与离场还原、警用直升机与徒步敌人追踪、高楼防穿模、自动收起手机',
+          changes='修复「行动设置」中锁定半径与齐射波次数值不显示的问题，精简设置页冗余文字并放宽行距；保留原生体积激光、5 种特效、白天阴天、据点交火追踪与 512 KiB 线程栈',
           **look.app_args())
 
 # ---- the frozen contract (docs/SPEC.md 3.2 - 3.4), in its order ----
@@ -82,7 +82,12 @@ toast = app.text('toast')                      # TXT_TOAST: 开启 / 关闭
 autocall = app.text('autocall')                # TXT_AUTOCALL: 开启 / 关闭 (opening the app calls the saucer)
 # INT_EFFECT 0-4 (特效模式): an int, not a text: the SDK has 10 text slots (ui.NTEXTS) and all are taken above.
 effect = app.int('effect', max=4)
+# INT_RANGE_PACK 0-8 (radius_idx * 3 + rounds_idx): drives ROW_Radius & ROW_Rounds via PhoneExt2._widgetSubheaderText
+# (matching ROW_Effect's static-label pattern on adjustable rows without depending on PhoneExt RawText).
+range_pack = app.int('range_pack', max=8)
 EFFECTS = ('随机', '激光天雷', '反重力', '双满贯', '剧情光束')   # its values, in app.c's and ufo_core.h's order
+RADII = (('60 米', (0, 1, 2)), ('80 米', (3, 4, 5)), ('100 米', (6, 7, 8)))
+ROUNDS = (('清完再走', (0, 3, 6)), ('4 波', (1, 4, 7)), ('8 波', (2, 5, 8)))
 EVENTS = ('UFO_CALL', 'UFO_ABORT', 'UFO_SCAN', 'UFO_SETTINGS', 'UFO_MODE', 'UFO_RADIUS', 'UFO_ROUNDS', 'UFO_TOAST',
           'UFO_BACK', 'UFO_AUTO', 'UFO_EFFECT')
 
@@ -138,11 +143,12 @@ app.header_items = nav_items
 
 # ---- building blocks ----
 def cell(name, text_, ev=None, value=None, value_binding=None, text_color=INK, chevron=False, sep=True, h=None,
-         value_w=pt(170), value_size=BODY, choices=None, adjust=False):
+         value_w=pt(170), value_size=BODY, choices=None, alpha_choices=None, adjust=False):
     """A grouped-table row in look.cell's shape: text at the left, a gray value in a fixed box at the right (right
     aligned: no CJK width guess), an optional chevron. ev: focusable, gray while focused, Cross posts it; without
     ev the row is information only (never focusable, so it posts nothing). choices=(int path, labels): the value
-    is the label whose index the int holds (one label each, shown only for its value). adjust: D-pad Left / Right
+    is the label whose index the int holds (one label each, shown only for its value). alpha_choices=(int path,
+    [(label, matching_ints), ...]): same via bind_alpha for packed int values. adjust: D-pad Left / Right
     post ev too (Left with PHONE_EV_LEFT: app.c steps back), for rows that cycle through more than two values."""
     k = [rect('RECT_Cell', color=CELL, lp=FILL())]
     if ev: k.append(rect('RECT_Hilite', color=HILITE, lp=FILL(), binding=focus_binding()))
@@ -161,6 +167,12 @@ def cell(name, text_, ev=None, value=None, value_binding=None, text_color=INK, c
         k += [label('TXT_Value%d' % i, s, 'WIDGET_SUBHEADER_TEXT', LP(value_w, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, right, 0)),
                     color=GRAY, size=value_size, halign='RIGHT', binding=bind_if('Visible', path, i), ellipsis=True)
               for i, s in enumerate(labels)]
+    if alpha_choices:
+        path, entries = alpha_choices
+        k += [label('TXT_Value%d' % i, s, 'WIDGET_SUBHEADER_TEXT', LP(value_w, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, right, 0)),
+                    color=GRAY, size=value_size, halign='RIGHT',
+                    binding=bind_alpha(path, {v: 100 for v in vals}, default=0), ellipsis=True)
+              for i, (s, vals) in enumerate(entries)]
     if sep: k.append(look.hair('RECT_Sep', LP(h=3, va='VALIGN_BOTTOM', m=(X, 0, 0, 0))))
     return panel(name, k, LP(h=h or pt(44)), [focusable(), selectable(event(ev))] + ([adjustable(ev)] if adjust else [])
                  if ev else None)
@@ -264,48 +276,41 @@ def note(name, text_, top=0, size=pt(13), color=GRAY, center=False):
                  color=color, size=size, ellipsis=True, fit=True)
 
 
-# The page must end above the phone's visible bottom (PID 178: with the fifth strike row the
-# credit was cut in half, about 1453 units on the 1536 canvas). Six strike rows pt(37), rule rows
-# pt(32) and tighter note / credit gaps keep the credit's bottom at or above 1410 (render.py --tree).
 @app.page('settings')
 def settings():
-    row = pt(37)
+    row = pt(42)
     strike = look.group('Strike', [
         cell('ROW_Mode', '打击模式', ev='UFO_MODE', value_binding=bind_text(mode), chevron=True, h=row),
         cell('ROW_Effect', '特效模式', ev='UFO_EFFECT', choices=(effect, EFFECTS), chevron=True, h=row, adjust=True),
-        cell('ROW_Radius', '锁定半径', ev='UFO_RADIUS', value_binding=bind_text(radius), chevron=True, h=row, adjust=True),
-        cell('ROW_Rounds', '齐射波次', ev='UFO_ROUNDS', value_binding=bind_text(rounds), chevron=True, h=row, adjust=True),
+        cell('ROW_Radius', '锁定半径', ev='UFO_RADIUS', alpha_choices=(range_pack, RADII), chevron=True, h=row, adjust=True),
+        cell('ROW_Rounds', '齐射波次', ev='UFO_ROUNDS', alpha_choices=(range_pack, ROUNDS), chevron=True, h=row, adjust=True),
         cell('ROW_Toast', '游戏内提示', ev='UFO_TOAST', value_binding=bind_text(toast), chevron=True, h=row),
         cell('ROW_Auto', '打开即呼叫', ev='UFO_AUTO', value_binding=bind_text(autocall), chevron=True, sep=False, h=row)])
-    tips = stack('STACK_Tips', [note('TXT_Tip1', '按下即可切换，自动保存。每波最多打击 16 个目标。', top=pt(5)),
-                                note('TXT_Tip2', '声光演习：照常抵近锁定，但不引爆车辆。', top=pt(2))], LP(), padding=0)
     rules = info_group('Rules', [
-        cell('ROW_RuleSky', '呼叫条件', value='仅限室外露天', h=pt(32), value_w=pt(220), value_size=pt(15)),
-        cell('ROW_RuleSafe', '安全半径', value='车辆 12 米 · 徒步 4 米', h=pt(32), value_w=pt(220), value_size=pt(15)),
-        cell('ROW_RuleGuard', '保护对象', value='主角 · 同伴 · 座驾 · 任务', h=pt(32), value_w=pt(220), value_size=pt(15), sep=False)])
-    credit = stack('STACK_Credit', [note('TXT_Credit1', '基于 FruitBasket SDK v0.3.3 · GPL-3.0', top=pt(6), size=pt(12), center=True),
-                                    note('TXT_Credit2', '@Nicks_Works · hadobedo', top=pt(2), size=pt(12), center=True)], LP(), padding=0)
-    return stack('STACK_Settings', [look.section('TXT_StrikeTitle', '打击参数'), strike, tips,
-                                    look.section('TXT_RulesTitle', '安全守则'), rules, credit], LP(), padding=0)
+        cell('ROW_RuleSky', '呼叫条件', value='仅限室外露天', h=pt(38), value_w=pt(220), value_size=pt(15)),
+        cell('ROW_RuleSafe', '安全半径', value='车辆 12 米 · 徒步 4 米', h=pt(38), value_w=pt(220), value_size=pt(15)),
+        cell('ROW_RuleGuard', '保护对象', value='主角 · 同伴 · 座驾 · 任务', h=pt(38), value_w=pt(220), value_size=pt(15), sep=False)])
+    return stack('STACK_Settings', [look.section('TXT_StrikeTitle', '打击参数'), strike,
+                                    look.section('TXT_RulesTitle', '安全守则'), rules], LP(), padding=0)
 
 
 # ---- desktop previews: python sdk/tools/render.py --state <name> --rbf <out>/rbf/screen.rbf <this folder> ----
 _SETTINGS_TEXTS = {mode: '实弹打击', radius: '80 米', rounds: '清完再走', toast: '开启', autocall: '关闭'}
 PREVIEW_STATES = {
     'ready': {'focus': 'BTN_UFO_CALL_P0',
-              'ints': {can_call: 1, active: 0, progress: 0, progress_max: 100, ui.PAGE(): 0},
+              'ints': {can_call: 1, active: 0, progress: 0, progress_max: 100, range_pack: 3, ui.PAGE(): 0},
               'texts': {env_status: '露天室外 · 就绪', phase: '待命中 · 仅限室外露天呼叫', radar: '80m 威胁车辆: 2 辆 · 通缉 3 星',
                         detail: '保护: 主角/同伴/个人车/任务目标', **_SETTINGS_TEXTS}},
     'indoors': {'focus': 'BTN_UFO_CALL_P0',
-                'ints': {can_call: 0, active: 0, progress: 0, progress_max: 100, ui.PAGE(): 0},
+                'ints': {can_call: 0, active: 0, progress: 0, progress_max: 100, range_pack: 3, ui.PAGE(): 0},
                 'texts': {env_status: '室内受限 · 仅限室外', phase: '无法呼叫：请前往室外空旷处', radar: '80m 内无追捕或交火车辆',
                           detail: '保护: 主角/同伴/个人车/任务目标', **_SETTINGS_TEXTS}},
     'active': {'focus': 'BTN_UFO_ABORT_P0',
-               'ints': {can_call: 0, active: 1, progress: 55, progress_max: 100, ui.PAGE(): 0},
+               'ints': {can_call: 0, active: 1, progress: 55, progress_max: 100, range_pack: 3, ui.PAGE(): 0},
                'texts': {env_status: '空援行动中', phase: '齐射锁定 16 个目标 (第 2 波)', radar: '80 米 · 威胁 20 个 · 通缉 5 星',
                          detail: '齐射 第 1 波 · 命中 16 · 保护 12 米', **_SETTINGS_TEXTS}},
     'settings': {'focus': 'ROW_Mode_P1',
-                 'ints': {can_call: 1, active: 0, progress: 0, progress_max: 100, effect: 0, ui.PAGE(): app.page_index('settings')},
+                 'ints': {can_call: 1, active: 0, progress: 0, progress_max: 100, effect: 0, range_pack: 3, ui.PAGE(): app.page_index('settings')},
                  'texts': {env_status: '露天室外 · 就绪', phase: '待命中 · 仅限室外露天呼叫', **_SETTINGS_TEXTS}},
 }
 

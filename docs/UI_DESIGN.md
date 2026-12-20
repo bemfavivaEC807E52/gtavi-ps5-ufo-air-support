@@ -52,28 +52,23 @@ Canvas 864 × 1536 units. Side inset `X = pt(15) = 40`. Text sizes in `pt()` (×
 ```
 ┌ ‹ 主页 (EV_UFO_BACK) ──────── 行动设置 ──────────────┐
 │ 打击参数                                              │
-│ 打击模式                    实弹打击 ›  EV_UFO_MODE    │  ← mode            ROW_Mode   y=238 h=100
+│ 打击模式                    实弹打击 ›  EV_UFO_MODE    │  ← mode            ROW_Mode   h=pt(42)
 │ 特效模式                        随机 ›  EV_UFO_EFFECT  │  ← INT_EFFECT (5 labels, one shown)  ⇆ adjustable
-│ 锁定半径                       80 米 ›  EV_UFO_RADIUS  │  ← radius          ⇆ adjustable
-│ 齐射波次                    清完再走 ›  EV_UFO_ROUNDS  │  ← rounds          ⇆ adjustable
+│ 锁定半径                       80 米 ›  EV_UFO_RADIUS  │  ← INT_RANGE_PACK (3 alpha labels)   ⇆ adjustable
+│ 齐射波次                    清完再走 ›  EV_UFO_ROUNDS  │  ← INT_RANGE_PACK (3 alpha labels)   ⇆ adjustable
 │ 游戏内提示                      开启 ›  EV_UFO_TOAST   │  ← toast
-│ 打开即呼叫                      关闭 ›  EV_UFO_AUTO    │  ← autocall        ROW_Auto   y=738 h=100
-│ 按下即可切换，自动保存。每波最多打击 16 个目标。       │  TXT_Tip1 y=855
-│ 声光演习：照常抵近锁定，但不引爆车辆。                 │  TXT_Tip2 y=899
+│ 打开即呼叫                      关闭 ›  EV_UFO_AUTO    │  ← autocall
 │ 安全守则                                              │  information only (not focusable)
-│ 呼叫条件                         仅限室外露天          │  GRP_Rules y=1041 h=264
-│ 安全半径                        12 米内不开火          │
-│ 保护对象                  主角 · 同伴 · 座驾 · 任务     │
-│          基于 FruitBasket SDK v0.3.3 · GPL-3.0        │  GPL attribution (SPEC §5)
-│               @Nicks_Works · hadobedo                │  STACK_Credit y=1305 h=92: ends y=1397 (limit 1410)
+│ 呼叫条件                         仅限室外露天          │  GRP_Rules h=pt(38)/row
+│ 安全半径                    车辆 12 米 · 徒步 4 米     │
+│ 保护对象                  主角 · 同伴 · 座驾 · 任务     │  ends y=1338 (well above 1410 limit)
 └──────────────────────────────────────────────────────┘
 ```
 
-Six strike rows at pt(37), rule rows at pt(32) and tighter note / credit gaps keep the page inside the phone's
-visible area: PID 178 showed the credit cut in half at about 1453 units with five rows, so the credit's bottom must
-stay at or above 1410 (`render.py --live --state settings --tree`). 特效模式 values: `随机` / `激光天雷` / `反重力` /
-`双满贯` / `剧情光束`. They are an int, not a text: the SDK's 10 text slots are all taken, so `INT_EFFECT` (int 5)
-picks one of five labels by `bind_if('Visible', effect, i)`.
+In v1.0.2, redundant in-app tip and footer attribution lines were moved to `README.md`, giving the Settings rows
+comfortable spacing (`pt(42)` for strike rows, `pt(38)` for safety rules, bottom `y=1338`). `锁定半径` and `齐射波次`
+share `INT_RANGE_PACK` (int 6 on `PhoneExt2._widgetSubheaderText`, 0–8 = `radius_idx * 3 + rounds_idx`) via `bind_alpha`
+so adjustable rows render reliably on PS5 without depending on `PhoneExt` RawText.
 
 ## 3. How the ints drive the screen
 
@@ -101,7 +96,7 @@ picks one of five labels by `bind_if('Visible', effect, i)`.
 
 | Kind | Generated | Bound / used by |
 |---|---|---|
-| ints | `INT_CAN_CALL 0`, `INT_ACTIVE 1`, `INT_PROGRESS 2`, `INT_PROGRESS_MAX 4`, `INT_EFFECT 5` | light, both buttons, meter, the 特效模式 value |
+| ints | `INT_CAN_CALL 0`, `INT_ACTIVE 1`, `INT_PROGRESS 2`, `INT_PROGRESS_MAX 4`, `INT_EFFECT 5`, `INT_RANGE_PACK 6` | light, both buttons, meter, 特效模式, packed 锁定半径 + 齐射波次 |
 | texts | `TXT_ENV_STATUS 0`, `TXT_PHASE 1`, `TXT_RADAR 2`, `TXT_DETAIL 4`, `TXT_MODE 5`, `TXT_RADIUS 6`, `TXT_ROUNDS 7`, `TXT_TOAST 8`, `TXT_AUTOCALL 9` | one label each (`mode` twice: Home's Settings row and its own row) |
 | events | `EV_UFO_CALL, EV_UFO_ABORT, EV_UFO_SCAN, EV_UFO_SETTINGS, EV_UFO_MODE, EV_UFO_RADIUS, EV_UFO_ROUNDS, EV_UFO_TOAST, EV_UFO_BACK, EV_UFO_AUTO, EV_UFO_EFFECT` (enum 0–10, the order in SPEC §3.4) | exactly these eleven: no `EV_LOOK_NOP` or `EV_LINK*` |
 | pages | page 0, `PAGE_SETTINGS 1` | `phone_page(PAGE_SETTINGS)` / `phone_page(0)` |

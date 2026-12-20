@@ -100,6 +100,10 @@ static void render(void) {
     // 特效模式 (ufo_core.h UfoPrefs.effect): 0 随机, 1 激光天雷, 2 反重力, 3 双满贯, 4 剧情光束. An int
     // slot: layout.py shows the label of its value (every text slot of the SDK is taken).
     phone_int(INT_EFFECT,p.effect>=0 && p.effect<UFO_EFFECTS ? p.effect : 0);
+    // Packed radius (0:60m, 1:80m, 2:100m) * 3 + rounds (0:清完再走, 1:4波, 2:8波) on PhoneExt2 int 6.
+    int r_idx=p.radius==60 ? 0 : p.radius==100 ? 2 : 1;
+    int w_idx=p.rounds==4 ? 1 : p.rounds==8 ? 2 : 0;
+    phone_int(INT_RANGE_PACK,r_idx*3+w_idx);
 }
 
 void app_init(void) {

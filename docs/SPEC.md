@@ -1,4 +1,4 @@
-# GTA VI PS5 `ufo-airsupport` Explicit Specification (v1.0.1)
+# GTA VI PS5 `ufo-airsupport` Explicit Specification (v1.0.2)
 
 ## 1. Objective & Scope
 Build a native GTA VI in-game **iFruit Phone App** (`UFO 空援`, slug `ufoairsupport`) for **PS5 `PPSA38500 v01.002.001`** built on the open-source **FruitBasket SDK v0.3.3 (GPL-3.0)** (`https://github.com/hadobedo/FruitBasket`).
@@ -27,14 +27,14 @@ Both `layout.py` (owned by `seat-arch`) and `src/app.c` / `src/ufo_core.*` (owne
 ### 3.1 App Identity
 - `name`: `"UFO 空援"` (10 UTF-8 bytes, <= 47 byte limit)
 - `slug`: `"ufoairsupport"` (`[a-z0-9_]`, 13 chars <= 23)
-- `version`: `"1.0.1"`
+- `version`: `"1.0.2"`
 - `game`: `"01.002.001"`
 - `glyph`: `"APP_ICON_AI_ASSISTANT_SMALL"` (fallback while custom `icon.bc7` loads)
 - `icon`: `icon.png` (256x256 custom UFO/orbital lock artwork -> `icon.bc7`)
 - `close_on_exit`: `False` (MUST stay running after player puts phone away so background sortie continues via `PHONE_NATIVE_ANY_TIME`!)
 - `author`: `"ACC / FruitBasket SDK"`
 
-### 3.2 Named Int Slots (5 of 6 available; Int 3 reserved by SDK)
+### 3.2 Named Int Slots (6 of 6 available; Int 3 reserved by SDK)
 | `layout.py` declaration | C macro (`app_gen.h`) | Meaning & Range |
 |---|---|---|
 | `app.int('can_call', max=1)` | `INT_CAN_CALL` | `1` = outdoors + open sky + idle + game ready; `0` = blocked (button grayed with `off_selectable=True`) |
@@ -42,6 +42,7 @@ Both `layout.py` (owned by `seat-arch`) and `src/app.c` / `src/ufo_core.*` (owne
 | `app.int('progress', max=100)` | `INT_PROGRESS` | `0..100` sortie progress meter |
 | `app.int('progress_max', max=100)` | `INT_PROGRESS_MAX` | Always set to `100` on init |
 | `app.int('effect', max=4)` | `INT_EFFECT` | Settings row 特效模式 (iteration 6): `0` 随机 / `1` 激光天雷 / `2` 反重力 / `3` 双满贯 / `4` 剧情光束, drawn as five labels each shown for its value. An int, not a text: all 10 SDK text slots are taken (`PHONE_TEXTS 10`) |
+| `app.int('range_pack', max=8)` | `INT_RANGE_PACK` | Settings rows 锁定半径 & 齐射波次 (v1.0.2): packed `radius_idx * 3 + rounds_idx` (`0..8`) on `PhoneExt2._widgetSubheaderText` driving static `bind_alpha` labels so adjustable rows render reliably on PS5 without depending on `PhoneExt` RawText |
 
 ### 3.3 Named Text Slots (9 of 9 available; Text 3 reserved for card)
 | `layout.py` declaration | C macro (`app_gen.h`) | Meaning (UTF-8, <= 511 bytes) |
