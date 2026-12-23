@@ -8,6 +8,16 @@ Open **UFO 空援** on your in-game iFruit phone outdoors and press Cross to cal
 
 露天室外打开手机「UFO 空援」，按 × 呼叫飞碟；支持 5 种特效模式（原生体积激光、天雷、反重力、双满贯、剧情光束）与白天自动阴天薄雾，清除周边追捕警车、直升机与敌对目标，始终保护主角、同伴、个人座驾与任务目标（车辆 12 米 / 徒步 4 米安全距离）。
 
+## Screenshots
+
+![UFO Orbital Beam Strike on Police Cruiser](docs/images/ufo-orbital-beam-strike.jpg)
+
+| Night Hover & Police Helicopter Lock-On (`夜间悬停锁定警用直升机`) | Daytime Dark Overcast & 57-Light Hull (`白天阴天薄雾与 57 灯外壳`) |
+| :---: | :---: |
+| ![Night Hover Over Police Helicopter](docs/images/ufo-night-hover-heli.jpg) | ![Daytime Overcast UFO Hover](docs/images/ufo-daytime-overcast.jpg) |
+| **Intersection Orbital Strike (`路口追捕警车实时打击`)** | **Cleared Perimeter & Player Safety (`清场完成与安全距离保护`)** |
+| ![Orbital Strike Impact](docs/images/ufo-strike-blast.jpg) | ![Cleared Police Blockade Aftermath](docs/images/ufo-aftermath-safety.jpg) |
+
 ## Features
 
 - **In-Game iFruit Phone App (`UFO 空援`)**: Runs in the background after you put the phone away; automatically closes the phone on call acceptance unless busy. Sorties run until the area stays clear, the sortie reaches its limit (5-minute cap for Clear All, up to 4 volleys in Demo mode), or you reopen the app to recall the saucer.
